@@ -22,8 +22,9 @@ export function bindInput(canvas, handlers) {
     const map = {
       arrowup: 'up', w: 'up', arrowdown: 'down', s: 'down',
       arrowleft: 'left', a: 'left', arrowright: 'right', d: 'right',
-      enter: 'confirm', ' ': 'confirm', escape: 'cancel',
-      e: 'endTurn', tab: 'cycle', n: 'cycle', q: 'ability', f: 'ability', r: 'restart', m: 'mute',
+      enter: 'confirm', ' ': 'confirm', escape: 'cancel', x: 'cancel',
+      e: 'endTurn', tab: 'cycle', n: 'cycle', q: 'ability', f: 'ability',
+      r: 'restart', m: 'mute', t: 'threat',
     };
     if (map[k]) { e.preventDefault(); handlers.key(map[k]); }
   });

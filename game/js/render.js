@@ -1,9 +1,10 @@
-// render.js — every pixel: board, terrain, overlays, units, turn-order
-// strip, forecast panel, banners, victory screen. One job: draw the state.
+// render.js — every pixel v2: board, eleven terrains, weather overlay,
+// threat wash, link lines, telegraphs, status badges, objective tracker,
+// forecast + blast preview, banners, victory screen. One job: draw state.
 
-import { BOARD_X, BOARD_Y, COLS, ROWS, TILE, attackRing, key, ringAround, terrainAt, terrainInfo } from './board.js';
-import { forecast } from './combat.js';
-import { turnOrder } from './units.js';
+import { BOARD_H, BOARD_W, BOARD_X, BOARD_Y, COLS, ROWS, TILE, attackRing, ringAround, terrainAt, terrainInfo, threatTiles } from './board.js';
+import { STATUS_META, WEATHERS, forecast, linkAlly, weatherForRound } from './combat.js';
+import { HERO_COUNT, RAIDER_TOTAL, alive, turnOrder } from './units.js';
 import { isMuted } from './audio.js';
 
 export const UI = {
@@ -13,7 +14,7 @@ export const UI = {
   endBtn: { x: 820, y: 568, w: 420, h: 52 },
   muteBtn: { x: 1196, y: 10, w: 64, h: 38 },
   restartBtn: { x: 1196, y: 54, w: 64, h: 38 },
-  againBtn: { x: 490, y: 560, w: 300, h: 58 },
+  againBtn: { x: 490, y: 578, w: 300, h: 58 },
 };
 export const inRect = (p, r) => p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
 
@@ -21,6 +22,13 @@ const FONT = '"Segoe UI", system-ui, sans-serif';
 function text(ctx, s, x, y, size, color, align = 'left', weight = 600) {
   ctx.font = `${weight} ${size}px ${FONT}`;
   ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.fillStyle = color; ctx.fillText(s, x, y);
+}
+function outlinedText(ctx, s, x, y, size, color, align = 'center', weight = 800) {
+  ctx.font = `${weight} ${size}px ${FONT}`;
+  ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(8,14,22,0.9)';
+  ctx.strokeText(s, x, y);
   ctx.fillStyle = color; ctx.fillText(s, x, y);
 }
 function roundRect(ctx, x, y, w, h, r) {
@@ -40,10 +48,19 @@ function button(ctx, r, label, opts = {}) {
   text(ctx, label, r.x + r.w / 2, r.y + r.h / 2 + 1, opts.size || 19,
     opts.disabled ? '#7d8ea6' : '#ffffff', 'center', 800);
 }
+function hpBar(ctx, x, y, w, frac, h = 9) {
+  ctx.fillStyle = 'rgba(8,14,22,0.85)'; roundRect(ctx, x - 2, y - 2, w + 4, h + 4, 4); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.16)'; roundRect(ctx, x, y, w, h, 3); ctx.fill();
+  ctx.fillStyle = frac > 0.5 ? '#69f0ae' : frac > 0.25 ? '#ffd54f' : '#ff5252';
+  if (frac > 0) { roundRect(ctx, x, y, Math.max(4, w * frac), h, 3); ctx.fill(); }
+}
 
-const TILE_FILL = { '.': '#3d5a3a', F: '#2c4a2e', '^': '#6b5a43', '~': '#1d5f7a', B: '#8a6a45', '#': '#4a4f57', S: '#7a4a1d' };
+const TILE_FILL = {
+  '.': '#3d5a3a', F: '#2c4a2e', '^': '#6b5a43', '~': '#1d5f7a', B: '#8a6a45',
+  '#': '#4a4f57', S: '#7a4a1d', T: '#5d5a4a', M: '#33503e', L: '#3a2a28', w: '#2a6a7a',
+};
 
-function drawTerrainIcon(ctx, ch, cx, cy) {
+function drawTerrainIcon(ctx, ch, cx, cy, now) {
   ctx.save(); ctx.translate(cx, cy);
   if (ch === 'F') { // pine trees
     for (const [ox, oy, s] of [[-14, 6, 1], [12, 10, 0.8], [0, -12, 0.9]]) {
@@ -52,17 +69,24 @@ function drawTerrainIcon(ctx, ch, cx, cy) {
       ctx.fillStyle = '#2e7d32';
       ctx.beginPath(); ctx.moveTo(ox, oy - 18 * s); ctx.lineTo(ox - 7 * s, oy + 2 * s); ctx.lineTo(ox + 7 * s, oy + 2 * s); ctx.closePath(); ctx.fill();
     }
-  } else if (ch === '^') { // hill peak
+  } else if (ch === '^') { // hill peak with height pips
     ctx.fillStyle = '#8d795c';
     ctx.beginPath(); ctx.moveTo(-24, 16); ctx.lineTo(0, -20); ctx.lineTo(24, 16); ctx.closePath(); ctx.fill();
     ctx.fillStyle = '#e8e0cc';
     ctx.beginPath(); ctx.moveTo(-8, -8); ctx.lineTo(0, -20); ctx.lineTo(8, -8); ctx.lineTo(0, -3); ctx.closePath(); ctx.fill();
-  } else if (ch === '~') { // river waves
+  } else if (ch === '~' || ch === 'w') { // river waves / ford stones
     ctx.strokeStyle = 'rgba(174,226,255,0.75)'; ctx.lineWidth = 3; ctx.lineCap = 'round';
     for (const oy of [-14, 0, 14]) {
       ctx.beginPath();
       for (let i = 0; i <= 4; i++) ctx.lineTo(-24 + i * 12, oy + (i % 2 ? -4 : 4));
       ctx.stroke();
+    }
+    if (ch === 'w') {
+      ctx.fillStyle = '#9aa3ad';
+      for (const [ox, oy, r] of [[-16, -8, 8], [2, 2, 10], [18, -6, 7], [-4, 14, 7]]) {
+        ctx.beginPath(); ctx.ellipse(ox, oy, r, r * 0.62, 0, 0, 7); ctx.fill();
+      }
+      outlinedText(ctx, 'FORD', 0, 28, 10.5, '#b3e5fc');
     }
   } else if (ch === 'B') { // bridge planks
     ctx.fillStyle = '#a67c52'; ctx.fillRect(-34, -20, 68, 40);
@@ -74,12 +98,85 @@ function drawTerrainIcon(ctx, ch, cx, cy) {
     ctx.beginPath(); ctx.moveTo(-22, 16); ctx.lineTo(-14, -12); ctx.lineTo(4, -20); ctx.lineTo(22, -4); ctx.lineTo(20, 16); ctx.closePath(); ctx.fill();
     ctx.fillStyle = '#9aa3ad';
     ctx.beginPath(); ctx.moveTo(-14, -12); ctx.lineTo(4, -20); ctx.lineTo(10, -4); ctx.lineTo(-4, 2); ctx.closePath(); ctx.fill();
+  } else if (ch === 'T') { // fort: battlements + banner
+    ctx.fillStyle = '#8d8570'; ctx.fillRect(-24, -6, 48, 26);
+    ctx.fillStyle = '#a39a80';
+    for (let i = 0; i < 4; i++) ctx.fillRect(-24 + i * 13, -16, 9, 12);
+    ctx.fillStyle = '#4e4636'; ctx.fillRect(-6, 4, 12, 16);
+    ctx.strokeStyle = '#4e4636'; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.moveTo(14, -16); ctx.lineTo(14, -32); ctx.stroke();
+    ctx.fillStyle = '#c62828';
+    ctx.beginPath(); ctx.moveTo(14, -32); ctx.lineTo(30, -27); ctx.lineTo(14, -22); ctx.closePath(); ctx.fill();
+    outlinedText(ctx, 'FORT', 0, 30, 10.5, '#ffe0b2');
+  } else if (ch === 'M') { // marsh: puddles + reeds
+    ctx.fillStyle = 'rgba(90,160,170,0.55)';
+    ctx.beginPath(); ctx.ellipse(-10, 8, 18, 8, 0, 0, 7); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(14, -6, 13, 6, 0, 0, 7); ctx.fill();
+    ctx.strokeStyle = '#7cb342'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+    for (const ox of [-18, -6, 8, 20]) {
+      ctx.beginPath(); ctx.moveTo(ox, 16); ctx.quadraticCurveTo(ox + 3, 0, ox - 2, -14); ctx.stroke();
+      ctx.fillStyle = '#a1887f'; ctx.beginPath(); ctx.ellipse(ox - 2, -16, 3.4, 6, 0, 0, 7); ctx.fill();
+    }
+    outlinedText(ctx, 'MARSH', 0, 30, 10.5, '#a5d6a7');
+  } else if (ch === 'L') { // lava vent: glowing cracks
+    const pulse = 0.75 + 0.25 * Math.sin(now / 300 + cx);
+    ctx.fillStyle = '#241a18';
+    ctx.beginPath(); ctx.moveTo(-26, 18); ctx.lineTo(-12, -10); ctx.lineTo(6, -18); ctx.lineTo(26, -2); ctx.lineTo(22, 18); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = `rgba(255,${Math.floor(110 * pulse)},0,0.95)`; ctx.lineWidth = 3.5; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(-18, 12); ctx.lineTo(-4, 2); ctx.lineTo(6, 10); ctx.lineTo(18, 0); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(-6, -12); ctx.lineTo(0, -2); ctx.lineTo(-2, 8); ctx.stroke();
+    const g = ctx.createRadialGradient(0, 0, 2, 0, 0, 30);
+    g.addColorStop(0, `rgba(255,140,0,${0.4 * pulse})`); g.addColorStop(1, 'rgba(255,110,0,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(0, 0, 30, 0, 7); ctx.fill();
+    outlinedText(ctx, '🌋 LAVA 4', 0, 30, 10.5, '#ffab91');
   } else if (ch === 'S') { // ember shrine
     ctx.fillStyle = '#5d4125'; ctx.fillRect(-20, 8, 40, 12);
     ctx.fillStyle = '#8a6a45'; ctx.fillRect(-14, -16, 7, 26); ctx.fillRect(7, -16, 7, 26); ctx.fillRect(-20, -24, 40, 8);
     const g = ctx.createRadialGradient(0, -2, 2, 0, -2, 16);
     g.addColorStop(0, '#fff3c4'); g.addColorStop(0.5, '#ffb300'); g.addColorStop(1, 'rgba(255,110,0,0)');
     ctx.fillStyle = g; ctx.beginPath(); ctx.arc(0, -2, 16, 0, 7); ctx.fill();
+    outlinedText(ctx, '🔥 SHRINE', 0, 30, 10.5, '#ffccbc');
+  }
+  ctx.restore();
+}
+
+// Threat wash is recomputed only when the board actually changes.
+let threatCache = { sig: '', tiles: new Map() };
+function cachedThreat(state) {
+  const sig = state.units.map((u) => `${u.x},${u.y},${u.hp > 0 ? 1 : 0},${u.status.freeze}`).join('|');
+  if (sig !== threatCache.sig) threatCache = { sig, tiles: threatTiles(state.units) };
+  return threatCache.tiles;
+}
+
+function drawWeatherOverlay(ctx, state, now) {
+  const w = weatherForRound(state.round);
+  ctx.save();
+  ctx.beginPath(); ctx.rect(BOARD_X, BOARD_Y, BOARD_W, BOARD_H); ctx.clip();
+  ctx.fillStyle = w.tint;
+  ctx.fillRect(BOARD_X, BOARD_Y, BOARD_W, BOARD_H);
+  if (w.id === 'rain') {
+    ctx.strokeStyle = 'rgba(174,226,255,0.55)'; ctx.lineWidth = 2; ctx.lineCap = 'round';
+    for (let i = 0; i < 90; i++) {
+      const x = BOARD_X + ((i * 173 + now * 0.35) % (COLS * TILE));
+      const y = BOARD_Y + ((i * 271 + now * 0.9) % (ROWS * TILE));
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x - 5, y + 15); ctx.stroke();
+    }
+  } else if (w.id === 'storm') {
+    for (let i = 0; i < 70; i++) {
+      const x = BOARD_X + ((i * 197 + now * 0.12) % (COLS * TILE));
+      const y = BOARD_Y + ROWS * TILE - ((i * 149 + now * 0.22) % (ROWS * TILE));
+      ctx.fillStyle = i % 3 ? 'rgba(255,150,40,0.8)' : 'rgba(255,213,79,0.9)';
+      ctx.beginPath(); ctx.arc(x, y, 2 + (i % 3), 0, 7); ctx.fill();
+    }
+  } else if (w.id === 'fog') {
+    for (let i = 0; i < 14; i++) {
+      const x = BOARD_X + ((i * 211 + now * 0.03) % (COLS * TILE + 160)) - 80;
+      const y = BOARD_Y + ((i * 167) % (ROWS * TILE));
+      const g = ctx.createRadialGradient(x, y, 4, x, y, 95);
+      g.addColorStop(0, 'rgba(220,232,245,0.30)'); g.addColorStop(1, 'rgba(220,232,245,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.ellipse(x, y, 110, 42, 0, 0, 7); ctx.fill();
+    }
   }
   ctx.restore();
 }
@@ -90,26 +187,33 @@ function drawBoard(ctx, state, now) {
     ctx.fillStyle = TILE_FILL[ch];
     if (ch === '.' && (x + y) % 2) ctx.fillStyle = '#446544';
     ctx.fillRect(px, py, TILE, TILE);
-    drawTerrainIcon(ctx, ch, px + TILE / 2, py + TILE / 2);
+    drawTerrainIcon(ctx, ch, px + TILE / 2, py + TILE / 2, now);
     ctx.strokeStyle = 'rgba(10,18,28,0.45)'; ctx.lineWidth = 1;
     ctx.strokeRect(px + 0.5, py + 0.5, TILE - 1, TILE - 1);
   }
+  drawWeatherOverlay(ctx, state, now); // sky first, tactical overlays pop over it
+  // Enemy threat wash (magenta): where raiders can strike next phase.
+  if (state.showThreat && (state.phase === 'player' || state.phase === 'enemy')) {
+    for (const t of cachedThreat(state).values()) {
+      const px = BOARD_X + t.x * TILE, py = BOARD_Y + t.y * TILE;
+      ctx.fillStyle = 'rgba(255,0,128,0.13)'; ctx.fillRect(px + 2, py + 2, TILE - 4, TILE - 4);
+      ctx.strokeStyle = 'rgba(255,64,160,0.55)'; ctx.lineWidth = 1.5;
+      ctx.strokeRect(px + 2.5, py + 2.5, TILE - 5, TILE - 5);
+    }
+  }
   const sel = state.units.find((u) => u.id === state.selectedId);
-  // Movement overlay: translucent blue, board stays readable underneath.
   if (sel && state.phase === 'player' && !sel.acted && state.mode === 'move') {
     for (const t of state.reach.values()) {
       const px = BOARD_X + t.x * TILE, py = BOARD_Y + t.y * TILE;
-      ctx.fillStyle = 'rgba(66,165,245,0.42)'; ctx.fillRect(px + 2, py + 2, TILE - 4, TILE - 4);
+      ctx.fillStyle = 'rgba(66,165,245,0.52)'; ctx.fillRect(px + 2, py + 2, TILE - 4, TILE - 4);
       ctx.fillStyle = 'rgba(220,242,255,0.9)';
       ctx.beginPath(); ctx.arc(px + TILE / 2, py + TILE / 2, 5, 0, 7); ctx.fill();
     }
-    // Attack ring: red outline only, never a filled wash.
     ctx.strokeStyle = 'rgba(255,82,82,0.95)'; ctx.lineWidth = 3;
     for (const t of attackRing(sel)) {
       ctx.strokeRect(BOARD_X + t.x * TILE + 3, BOARD_Y + t.y * TILE + 3, TILE - 6, TILE - 6);
     }
   }
-  // Ability targeting ring + AoE footprint.
   if (sel && state.mode === 'ability') {
     const spec = state.abilitySpec;
     ctx.strokeStyle = 'rgba(206,147,216,0.95)'; ctx.lineWidth = 3;
@@ -120,12 +224,43 @@ function drawBoard(ctx, state, now) {
       for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
         const x = state.hover.x + dx, y = state.hover.y + dy;
         if (x < 0 || y < 0 || x >= COLS || y >= ROWS) continue;
-        ctx.fillStyle = 'rgba(255,110,0,0.45)';
+        ctx.fillStyle = 'rgba(255,110,0,0.48)';
         ctx.fillRect(BOARD_X + x * TILE + 2, BOARD_Y + y * TILE + 2, TILE - 4, TILE - 4);
+        ctx.strokeStyle = 'rgba(255,213,79,0.9)'; ctx.lineWidth = 2;
+        ctx.strokeRect(BOARD_X + x * TILE + 2.5, BOARD_Y + y * TILE + 2.5, TILE - 5, TILE - 5);
       }
     }
   }
-  // Hover + keyboard cursor.
+  // Boss slam telegraph: hatched orange cross + label.
+  if (state.telegraph) {
+    for (const t of state.telegraph.tiles) {
+      if (t.x < 0 || t.y < 0 || t.x >= COLS || t.y >= ROWS) continue;
+      const px = BOARD_X + t.x * TILE, py = BOARD_Y + t.y * TILE;
+      ctx.fillStyle = 'rgba(255,87,34,0.42)'; ctx.fillRect(px + 2, py + 2, TILE - 4, TILE - 4);
+      ctx.strokeStyle = 'rgba(255,213,79,0.85)'; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(px + 6, py + TILE - 6); ctx.lineTo(px + TILE - 6, py + 6);
+      ctx.moveTo(px + 6, py + 6); ctx.lineTo(px + TILE - 6, py + TILE - 6);
+      ctx.stroke();
+    }
+    const c = state.telegraph.tiles[0];
+    outlinedText(ctx, state.telegraph.label, BOARD_X + c.x * TILE + TILE / 2,
+      Math.min(BOARD_Y + BOARD_H - 14, BOARD_Y + (c.y + 2) * TILE + 16), 17, '#ffd54f');
+  }
+  // LINK line: gold dashed thread from the linking ally to the target.
+  const target = state.units.find((u) => u.id === state.forecastTargetId && u.hp > 0);
+  if (sel && target) {
+    const link = linkAlly(state.units, sel, target);
+    if (link) {
+      ctx.save();
+      ctx.strokeStyle = '#ffd54f'; ctx.lineWidth = 3.5; ctx.setLineDash([8, 6]);
+      ctx.lineDashOffset = -now / 40;
+      ctx.beginPath(); ctx.moveTo(link.px, link.py - 16); ctx.lineTo(target.px, target.py - 16); ctx.stroke();
+      ctx.setLineDash([]);
+      outlinedText(ctx, '🔗 LINK +3', (link.px + target.px) / 2, Math.min(link.py, target.py) - 82, 16, '#ffd54f');
+      ctx.restore();
+    }
+  }
   if (state.hover) {
     ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2.5;
     ctx.strokeRect(BOARD_X + state.hover.x * TILE + 1.5, BOARD_Y + state.hover.y * TILE + 1.5, TILE - 3, TILE - 3);
@@ -146,11 +281,17 @@ function drawUnit(ctx, u, state, now) {
   const cx = u.px + u.lungeX, cy = u.py + u.lungeY;
   const bob = dead ? 0 : Math.sin(now / 420 + u.id * 1.7) * 1.6;
   ctx.save(); ctx.globalAlpha = fade * (u.acted && u.side === 'player' && state.phase === 'player' ? 0.55 : 1);
-  // Shadow + side ring.
   ctx.fillStyle = 'rgba(0,0,0,0.35)';
   ctx.beginPath(); ctx.ellipse(cx, cy + 26, 24, 8, 0, 0, 7); ctx.fill();
   ctx.strokeStyle = u.side === 'player' ? '#2ee6c8' : '#ff5252'; ctx.lineWidth = 3;
   ctx.beginPath(); ctx.ellipse(cx, cy + 25, 25, 9, 0, 0, 7); ctx.stroke();
+  if (u.enraged && !dead) { // phase-2 aura
+    const p = 1 + 0.1 * Math.sin(now / 150);
+    ctx.strokeStyle = 'rgba(255,23,68,0.9)'; ctx.lineWidth = 4.5;
+    ctx.beginPath(); ctx.arc(cx, cy + bob, 37 * p, 0, 7); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,110,0,0.55)'; ctx.lineWidth = 8;
+    ctx.beginPath(); ctx.arc(cx, cy + bob, 41 * p, 0, 7); ctx.stroke();
+  }
   if (u.id === state.selectedId) {
     const p = 1 + 0.08 * Math.sin(now / 160);
     ctx.strokeStyle = '#ffd54f'; ctx.lineWidth = 4;
@@ -160,72 +301,130 @@ function drawUnit(ctx, u, state, now) {
     ctx.strokeStyle = '#ff1744'; ctx.lineWidth = 4;
     ctx.beginPath(); ctx.arc(cx, cy + bob, 31, 0, 7); ctx.stroke();
   }
-  // Body: distinct silhouette per class.
   ctx.translate(cx, cy + bob);
   ctx.fillStyle = u.flash > now ? '#ffffff' : u.color;
   ctx.strokeStyle = u.dark; ctx.lineWidth = 3;
-  const s = u.boss ? 1.32 : 1.16; ctx.scale(s, s);
-  ctx.beginPath();
-  if (u.shape === 'shield') { ctx.moveTo(-17, -16); ctx.lineTo(17, -16); ctx.lineTo(17, 8); ctx.lineTo(0, 26); ctx.lineTo(-17, 8); }
-  else if (u.shape === 'hat' || u.shape === 'crown') { ctx.moveTo(-18, 24); ctx.lineTo(-11, -8); ctx.lineTo(11, -8); ctx.lineTo(18, 24); }
-  else { ctx.moveTo(-16, 24); ctx.quadraticCurveTo(-19, -14, 0, -16); ctx.quadraticCurveTo(19, -14, 16, 24); }
-  ctx.closePath(); ctx.fill(); ctx.stroke();
-  // Head.
-  ctx.fillStyle = u.side === 'player' ? '#f2c79b' : '#a8b596';
-  ctx.beginPath(); ctx.arc(0, -17, 10.5, 0, 7); ctx.fill(); ctx.stroke();
-  ctx.fillStyle = '#1b2432';
-  ctx.beginPath(); ctx.arc(-3.5, -18, 1.7, 0, 7); ctx.arc(3.5, -18, 1.7, 0, 7); ctx.fill();
-  // Class accessory: the silhouette tell.
-  ctx.strokeStyle = u.dark; ctx.fillStyle = u.dark; ctx.lineWidth = 3.5; ctx.lineCap = 'round';
-  if (u.shape === 'shield') {
-    ctx.fillStyle = '#cfd8dc'; ctx.strokeStyle = '#546e7a';
-    ctx.beginPath(); ctx.moveTo(12, -8); ctx.lineTo(27, -8); ctx.lineTo(27, 10); ctx.lineTo(19.5, 20); ctx.lineTo(12, 10); ctx.closePath(); ctx.fill(); ctx.stroke();
-    text(ctx, '✚', 19.5, 3, 15, '#c2571b', 'center', 900);
-  } else if (u.shape === 'bow') {
-    ctx.beginPath(); ctx.arc(17, 0, 19, -1.25, 1.25); ctx.stroke();
-    ctx.lineWidth = 1.6; ctx.beginPath(); ctx.moveTo(17 + 19 * Math.cos(-1.25), 19 * Math.sin(-1.25));
-    ctx.lineTo(17 + 19 * Math.cos(1.25), 19 * Math.sin(1.25)); ctx.stroke();
-  } else if (u.shape === 'hat') {
+  const s = u.boss ? 1.22 : u.shape === 'golem' ? 1.3 : 1.16; ctx.scale(s, s);
+  if (u.shape === 'hound') { // quadruped beast
+    ctx.beginPath(); ctx.ellipse(0, 8, 22, 12, 0, 0, 7); ctx.fill(); ctx.stroke();
+    ctx.fillRect(-16, 14, 6, 12); ctx.fillRect(10, 14, 6, 12);
+    ctx.beginPath(); ctx.arc(20, -2, 10, 0, 7); ctx.fill(); ctx.stroke();
     ctx.fillStyle = u.dark;
-    ctx.beginPath(); ctx.moveTo(-14, -24); ctx.lineTo(3, -46); ctx.lineTo(14, -24); ctx.closePath(); ctx.fill();
-    ctx.fillRect(-17, -26, 34, 5);
-    ctx.strokeStyle = '#6e4f2a'; ctx.beginPath(); ctx.moveTo(19, 22); ctx.lineTo(15, -20); ctx.stroke();
-    ctx.fillStyle = '#ffb300'; ctx.beginPath(); ctx.arc(15, -24, 5.5, 0, 7); ctx.fill();
-  } else if (u.shape === 'staff') {
-    ctx.strokeStyle = '#6e4f2a'; ctx.beginPath(); ctx.moveTo(19, 24); ctx.lineTo(19, -26); ctx.stroke();
-    ctx.fillStyle = '#fff8e1'; ctx.beginPath(); ctx.arc(19, -31, 6.5, 0, 7); ctx.fill();
-    text(ctx, '✚', 0, 6, 19, '#ffffff', 'center', 900);
-  } else if (u.shape === 'ears') {
-    ctx.fillStyle = u.dark;
-    ctx.beginPath(); ctx.moveTo(-9, -24); ctx.lineTo(-24, -34); ctx.lineTo(-13, -14); ctx.closePath(); ctx.fill();
-    ctx.beginPath(); ctx.moveTo(9, -24); ctx.lineTo(24, -34); ctx.lineTo(13, -14); ctx.closePath(); ctx.fill();
-  } else if (u.shape === 'horns') {
-    ctx.strokeStyle = '#eceff1'; ctx.lineWidth = 4.5;
-    ctx.beginPath(); ctx.arc(-13, -22, 8, 2.6, 5.6); ctx.stroke();
-    ctx.beginPath(); ctx.arc(13, -22, 8, -2.4, 0.5); ctx.stroke();
-  } else if (u.shape === 'mask') {
-    ctx.fillStyle = '#eceff1'; roundRect(ctx, -10, -27, 20, 15, 6); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(14, -10); ctx.lineTo(10, -22); ctx.lineTo(20, -12); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(24, -10); ctx.lineTo(26, -22); ctx.lineTo(30, -10); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = u.dark; ctx.lineWidth = 4; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(-21, 4); ctx.quadraticCurveTo(-32, -4, -28, -14); ctx.stroke();
+    ctx.fillStyle = '#ffeb3b'; ctx.beginPath(); ctx.arc(23, -4, 2.2, 0, 7); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.moveTo(26, 4); ctx.lineTo(29, 10); ctx.lineTo(31, 4); ctx.closePath(); ctx.fill();
+  } else if (u.shape === 'golem') { // slab body, glowing core
+    roundRect(ctx, -19, -14, 38, 40, 7); ctx.fill(); ctx.stroke();
+    roundRect(ctx, -27, -8, 10, 26, 5); ctx.fill(); ctx.stroke();
+    roundRect(ctx, 17, -8, 10, 26, 5); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = u.dark; roundRect(ctx, -11, -30, 22, 17, 5); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#ffeb3b';
+    ctx.beginPath(); ctx.arc(-4.5, -22, 2.6, 0, 7); ctx.arc(4.5, -22, 2.6, 0, 7); ctx.fill();
+    const g = ctx.createRadialGradient(0, 4, 1, 0, 4, 11);
+    g.addColorStop(0, '#fff3c4'); g.addColorStop(0.5, '#ffb300'); g.addColorStop(1, 'rgba(255,110,0,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(0, 4, 11, 0, 7); ctx.fill();
+    ctx.strokeStyle = u.dark; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(-16, -6); ctx.lineTo(-8, 2); ctx.lineTo(-14, 12); ctx.stroke();
+  } else {
+    ctx.beginPath();
+    if (u.shape === 'shield') { ctx.moveTo(-17, -16); ctx.lineTo(17, -16); ctx.lineTo(17, 8); ctx.lineTo(0, 26); ctx.lineTo(-17, 8); }
+    else if (u.shape === 'hat' || u.shape === 'crown' || u.shape === 'frost') { ctx.moveTo(-18, 24); ctx.lineTo(-11, -8); ctx.lineTo(11, -8); ctx.lineTo(18, 24); }
+    else { ctx.moveTo(-16, 24); ctx.quadraticCurveTo(-19, -14, 0, -16); ctx.quadraticCurveTo(19, -14, 16, 24); }
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = u.side === 'player' ? '#f2c79b' : '#a8b596';
+    ctx.beginPath(); ctx.arc(0, -17, 10.5, 0, 7); ctx.fill(); ctx.stroke();
     ctx.fillStyle = '#1b2432';
-    ctx.beginPath(); ctx.arc(-4, -20, 2.2, 0, 7); ctx.arc(4, -20, 2.2, 0, 7); ctx.fill();
-  } else if (u.shape === 'crown') {
-    ctx.fillStyle = '#ffd54f'; ctx.strokeStyle = '#9a7b12'; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.moveTo(-13, -25); ctx.lineTo(-13, -38); ctx.lineTo(-6, -30); ctx.lineTo(0, -41);
-    ctx.lineTo(6, -30); ctx.lineTo(13, -38); ctx.lineTo(13, -25); ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.arc(-3.5, -18, 1.7, 0, 7); ctx.arc(3.5, -18, 1.7, 0, 7); ctx.fill();
+    ctx.strokeStyle = u.dark; ctx.fillStyle = u.dark; ctx.lineWidth = 3.5; ctx.lineCap = 'round';
+    if (u.shape === 'shield') {
+      ctx.fillStyle = '#cfd8dc'; ctx.strokeStyle = '#546e7a';
+      ctx.beginPath(); ctx.moveTo(12, -8); ctx.lineTo(27, -8); ctx.lineTo(27, 10); ctx.lineTo(19.5, 20); ctx.lineTo(12, 10); ctx.closePath(); ctx.fill(); ctx.stroke();
+      text(ctx, '✚', 19.5, 3, 15, '#c2571b', 'center', 900);
+    } else if (u.shape === 'bow') {
+      ctx.beginPath(); ctx.arc(17, 0, 19, -1.25, 1.25); ctx.stroke();
+      ctx.lineWidth = 1.6; ctx.beginPath(); ctx.moveTo(17 + 19 * Math.cos(-1.25), 19 * Math.sin(-1.25));
+      ctx.lineTo(17 + 19 * Math.cos(1.25), 19 * Math.sin(1.25)); ctx.stroke();
+    } else if (u.shape === 'hat') {
+      ctx.fillStyle = u.dark;
+      ctx.beginPath(); ctx.moveTo(-14, -24); ctx.lineTo(3, -46); ctx.lineTo(14, -24); ctx.closePath(); ctx.fill();
+      ctx.fillRect(-17, -26, 34, 5);
+      ctx.strokeStyle = '#6e4f2a'; ctx.beginPath(); ctx.moveTo(19, 22); ctx.lineTo(15, -20); ctx.stroke();
+      ctx.fillStyle = '#ffb300'; ctx.beginPath(); ctx.arc(15, -24, 5.5, 0, 7); ctx.fill();
+    } else if (u.shape === 'frost') { // hood + ice crystal
+      ctx.strokeStyle = u.dark; ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.arc(0, -17, 13, Math.PI * 0.95, Math.PI * 2.05); ctx.stroke();
+      ctx.strokeStyle = '#6e4f2a'; ctx.lineWidth = 3.5;
+      ctx.beginPath(); ctx.moveTo(19, 22); ctx.lineTo(15, -18); ctx.stroke();
+      ctx.fillStyle = '#b3e5fc'; ctx.strokeStyle = '#0277bd'; ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.moveTo(15, -34); ctx.lineTo(21, -22); ctx.lineTo(15, -14); ctx.lineTo(9, -22); ctx.closePath();
+      ctx.fill(); ctx.stroke();
+      text(ctx, '❄', 0, 7, 16, '#e1f5fe', 'center', 900);
+    } else if (u.shape === 'staff') {
+      ctx.strokeStyle = '#6e4f2a'; ctx.beginPath(); ctx.moveTo(19, 24); ctx.lineTo(19, -26); ctx.stroke();
+      ctx.fillStyle = '#fff8e1'; ctx.beginPath(); ctx.arc(19, -31, 6.5, 0, 7); ctx.fill();
+      text(ctx, '✚', 0, 6, 19, '#ffffff', 'center', 900);
+    } else if (u.shape === 'ears') {
+      ctx.fillStyle = u.dark;
+      ctx.beginPath(); ctx.moveTo(-9, -24); ctx.lineTo(-24, -34); ctx.lineTo(-13, -14); ctx.closePath(); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(9, -24); ctx.lineTo(24, -34); ctx.lineTo(13, -14); ctx.closePath(); ctx.fill();
+    } else if (u.shape === 'horns') {
+      ctx.strokeStyle = '#eceff1'; ctx.lineWidth = 4.5;
+      ctx.beginPath(); ctx.arc(-13, -22, 8, 2.6, 5.6); ctx.stroke();
+      ctx.beginPath(); ctx.arc(13, -22, 8, -2.4, 0.5); ctx.stroke();
+    } else if (u.shape === 'mask') {
+      ctx.fillStyle = '#eceff1'; roundRect(ctx, -10, -27, 20, 15, 6); ctx.fill();
+      ctx.fillStyle = '#1b2432';
+      ctx.beginPath(); ctx.arc(-4, -20, 2.2, 0, 7); ctx.arc(4, -20, 2.2, 0, 7); ctx.fill();
+    } else if (u.shape === 'crown') {
+      ctx.fillStyle = '#ffd54f'; ctx.strokeStyle = '#9a7b12'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(-13, -25); ctx.lineTo(-13, -38); ctx.lineTo(-6, -30); ctx.lineTo(0, -41);
+      ctx.lineTo(6, -30); ctx.lineTo(13, -38); ctx.lineTo(13, -25); ctx.closePath(); ctx.fill(); ctx.stroke();
+    }
   }
   if (u.stance) text(ctx, '🛡', -22, -26, 17, '#fff', 'center');
   ctx.restore();
   if (dead) return;
-  // Class letter badge + HP bar with numbers.
+  // Frozen: ice block over the body.
+  if (u.status.freeze > 0) {
+    ctx.save(); ctx.globalAlpha = fade;
+    ctx.fillStyle = 'rgba(129,212,250,0.38)';
+    roundRect(ctx, cx - 27, cy - 42, 54, 72, 10); ctx.fill();
+    ctx.strokeStyle = 'rgba(225,245,254,0.95)'; ctx.lineWidth = 2.5; ctx.stroke();
+    ctx.strokeStyle = 'rgba(225,245,254,0.7)'; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.moveTo(cx - 20, cy - 34); ctx.lineTo(cx - 4, cy - 8); ctx.lineTo(cx - 14, cy + 16); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx + 18, cy - 30); ctx.lineTo(cx + 6, cy - 4); ctx.lineTo(cx + 16, cy + 20); ctx.stroke();
+    ctx.restore();
+  }
   ctx.save(); ctx.globalAlpha = fade;
+  // Name label + class badge + HP bar (top-row units label below instead,
+  // so nothing spills into the header).
+  const topRow = u.y === 0;
+  const nameY = topRow ? cy + 58 : cy - 60;
+  const by = topRow ? cy + 38 : cy - 50;
+  outlinedText(ctx, u.name, cx, nameY, u.boss ? 13 : 11.5,
+    u.side === 'player' ? '#b2f5e8' : '#ffcdd2');
+  if (u.enraged) outlinedText(ctx, '⚠ PHASE 2', cx, topRow ? cy + 74 : cy - 76, 13, '#ff5252');
   ctx.fillStyle = u.dark; ctx.beginPath(); ctx.arc(cx - 24, cy + 22, 11, 0, 7); ctx.fill();
   ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.6; ctx.stroke();
   text(ctx, u.icon, cx - 24, cy + 23, 14, '#fff', 'center', 900);
-  const bw = 56, bx = cx - bw / 2, by = cy - 44;
-  ctx.fillStyle = 'rgba(8,14,22,0.85)'; roundRect(ctx, bx - 2, by - 2, bw + 4, 13, 4); ctx.fill();
-  const frac = u.hp / u.maxHp;
-  ctx.fillStyle = frac > 0.5 ? '#69f0ae' : frac > 0.25 ? '#ffd54f' : '#ff5252';
-  if (frac > 0) { roundRect(ctx, bx, by, bw * frac, 9, 3); ctx.fill(); }
+  const bw = 56, bx = cx - bw / 2;
+  hpBar(ctx, bx, by, bw, u.hp / u.maxHp);
   text(ctx, `${u.hp}/${u.maxHp}`, cx, by + 5, 10.5, '#ffffff', 'center', 800);
+  // Status badges: icon + turns left, stacked at the HP bar's right.
+  const kinds = ['burn', 'poison', 'freeze'].filter((k) => u.status[k] > 0);
+  kinds.forEach((kind, i) => {
+    const meta = STATUS_META[kind];
+    const px = cx + 40, py = by + 5 + i * 21;
+    ctx.fillStyle = 'rgba(8,14,22,0.88)';
+    ctx.beginPath(); ctx.arc(px, py, 10.5, 0, 7); ctx.fill();
+    ctx.strokeStyle = meta.color; ctx.lineWidth = 2; ctx.stroke();
+    text(ctx, meta.icon, px - 1, py + 1, 11, '#fff', 'center', 900);
+    outlinedText(ctx, String(u.status[kind]), px + 11, py + 7, 11, meta.color);
+  });
   ctx.restore();
 }
 
@@ -233,30 +432,46 @@ function drawHeader(ctx, state) {
   const g = ctx.createLinearGradient(0, 0, 0, 104);
   g.addColorStop(0, '#16263e'); g.addColorStop(1, '#0d1626');
   ctx.fillStyle = g; ctx.fillRect(0, 0, 1280, 104);
-  text(ctx, '🔥 EMBERFALL TACTICS', 20, 30, 31, '#ffb74d', 'left', 900);
-  text(ctx, 'Objective: defeat all raiders — or seize the Ember Shrine (top-right)', 20, 66, 16.5, '#cfe3f5');
+  const w = weatherForRound(state.round);
+  const next = WEATHERS[state.round % WEATHERS.length];
+  text(ctx, '🔥 EMBERFALL TACTICS v2', 20, 28, 29, '#ffb74d', 'left', 900);
+  text(ctx, 'Objective: defeat 9 raiders (2 waves) — or seize the Ember Shrine', 20, 60, 16, '#cfe3f5');
+  text(ctx, `${w.icon} ${w.name}: ${w.desc}   ·   next ${next.icon} ${next.name}`,
+    20, 88, 15, '#ffd54f', 'left', 800);
   const phaseLabel = state.phase === 'player' ? 'PLAYER PHASE' : state.phase === 'enemy' ? 'ENEMY PHASE' : '';
   if (phaseLabel) {
-    roundRect(ctx, 560, 12, 196, 38, 9);
+    roundRect(ctx, 556, 12, 200, 38, 9);
     ctx.fillStyle = state.phase === 'player' ? '#14604e' : '#7f1d1d'; ctx.fill();
-    text(ctx, phaseLabel, 658, 32, 19, '#fff', 'center', 900);
+    text(ctx, phaseLabel, 656, 32, 19, '#fff', 'center', 900);
   }
-  text(ctx, `Round ${state.round}`, 658, 72, 19, '#ffd54f', 'center', 900);
+  text(ctx, `Round ${state.round} · ${w.icon}`, 656, 72, 19, '#ffd54f', 'center', 900);
   button(ctx, UI.muteBtn, isMuted() ? '🔇' : '🔊', { size: 19 });
   button(ctx, UI.restartBtn, '↻', { size: 22 });
-  // Turn-order strip: initiative, fastest first.
-  text(ctx, 'TURN ORDER (by speed)', 782, 22, 13, '#8fb3d9', 'left', 800);
+  text(ctx, 'TURN ORDER (by speed)', 778, 20, 13, '#8fb3d9', 'left', 800);
   const order = turnOrder(state.units);
+  const spacing = Math.min(32, 404 / Math.max(1, order.length));
+  const r = Math.min(16, spacing / 2 - 1);
   order.forEach((u, i) => {
-    const x = 782 + i * 40, y = 58;
+    const x = 778 + i * spacing + spacing / 2, y = 56;
     const active = u.id === state.selectedId || u.id === state.activeEnemyId;
-    ctx.fillStyle = u.color; ctx.beginPath(); ctx.arc(x + 17, y, 17, 0, 7); ctx.fill();
-    ctx.strokeStyle = active ? '#ffd54f' : u.side === 'player' ? '#2ee6c8' : '#ff5252';
-    ctx.lineWidth = active ? 4.5 : 2.5; ctx.stroke();
-    text(ctx, u.icon, x + 17, y + 1, 17, '#12202f', 'center', 900);
-    if (u.acted && u.side === 'player') text(ctx, '✓', x + 30, y - 14, 14, '#69f0ae', 'center', 900);
-    text(ctx, String(u.speed), x + 17, y + 29, 11.5, '#8fb3d9', 'center', 700);
+    ctx.fillStyle = u.color; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+    ctx.strokeStyle = u.enraged ? '#ff1744' : active ? '#ffd54f' : u.side === 'player' ? '#2ee6c8' : '#ff5252';
+    ctx.lineWidth = active || u.enraged ? 4 : 2.5; ctx.stroke();
+    text(ctx, u.icon, x, y + 1, Math.min(17, r + 2), '#12202f', 'center', 900);
+    if (u.acted && u.side === 'player') text(ctx, '✓', x + r - 1, y - r, 13, '#69f0ae', 'center', 900);
+    const kinds = ['burn', 'poison', 'freeze'].filter((k) => u.status[k] > 0);
+    if (kinds.length) text(ctx, STATUS_META[kinds[0]].icon, x - r + 1, y - r, 12, '#fff', 'center', 900);
+    text(ctx, String(u.speed), x, y + r + 11, 11, '#8fb3d9', 'center', 700);
   });
+}
+
+function forecastOpts(state, sel) {
+  const opts = { weather: weatherForRound(state.round) };
+  if (state.mode === 'ability' && sel.cls === 'Archer') Object.assign(opts, { ignoreCover: true, bonusDamage: 4 });
+  if (state.mode === 'ability' && sel.cls === 'Frost Adept') {
+    Object.assign(opts, { flatDamage: 7, statusLabel: 'freeze', noCounter: true });
+  }
+  return opts;
 }
 
 function drawSidePanel(ctx, state) {
@@ -265,51 +480,84 @@ function drawSidePanel(ctx, state) {
   const focus = hoverUnit || sel;
   panel(ctx, UI.panelX, 112, UI.panelW, 392);
   if (focus) {
-    ctx.fillStyle = focus.color; ctx.beginPath(); ctx.arc(848, 152, 26, 0, 7); ctx.fill();
-    ctx.strokeStyle = focus.side === 'player' ? '#2ee6c8' : '#ff5252'; ctx.lineWidth = 3.5; ctx.stroke();
-    text(ctx, focus.icon, 848, 153, 27, '#12202f', 'center', 900);
-    text(ctx, focus.name, 886, 140, 25, '#ffffff', 'left', 900);
-    text(ctx, `${focus.cls} · ${focus.side === 'player' ? 'Hero' : 'Raider'}${focus.boss ? ' · BOSS' : ''}`, 886, 168, 16, '#8fb3d9');
+    ctx.fillStyle = focus.color; ctx.beginPath(); ctx.arc(848, 150, 26, 0, 7); ctx.fill();
+    ctx.strokeStyle = focus.enraged ? '#ff1744' : focus.side === 'player' ? '#2ee6c8' : '#ff5252';
+    ctx.lineWidth = 3.5; ctx.stroke();
+    text(ctx, focus.icon, 848, 151, 27, '#12202f', 'center', 900);
+    text(ctx, focus.name, 886, 138, 24, '#ffffff', 'left', 900);
+    text(ctx, `${focus.cls} · ${focus.side === 'player' ? 'Hero' : 'Raider'}${focus.boss ? (focus.enraged ? ' · BOSS PHASE 2' : ' · BOSS') : ''}`,
+      886, 165, 15.5, focus.enraged ? '#ff8a80' : '#8fb3d9');
     const rows = [
       ['HP', `${focus.hp} / ${focus.maxHp}`], ['Move', String(focus.move)],
       ['Range', focus.rMin === focus.rMax ? String(focus.rMin) : `${focus.rMin}–${focus.rMax}`],
       ['Power', String(focus.power)], ['Armor', String(focus.armor)], ['Speed', String(focus.speed)],
     ];
     rows.forEach(([k, v], i) => {
-      const x = 824 + (i % 3) * 148, y = 206 + Math.floor(i / 3) * 34;
+      const x = 824 + (i % 3) * 148, y = 198 + Math.floor(i / 3) * 30;
       text(ctx, k, x, y, 14, '#8fb3d9'); text(ctx, v, x + 62, y, 17, '#fff', 'left', 800);
     });
     const t = terrainInfo(focus.x, focus.y);
-    text(ctx, `On: ${t.name}${t.cover ? ` (cover -${t.cover}% to be hit)` : ''}${t.high ? ' (high ground +2 dmg)' : ''}`,
-      824, 282, 15.5, '#a5d6a7');
-    // Ability + cooldown pips.
-    text(ctx, `★ ${focus.ability.name}`, 824, 312, 19, '#ce93d8', 'left', 900);
-    text(ctx, focus.ability.desc, 824, 338, 15, '#d7e6f5');
+    text(ctx, `On: ${t.name}${t.cover ? ` (cover -${t.cover}% to be hit)` : ''}${t.high ? ' (high ground +2 dmg)' : ''}${t.hazard ? ` (burns ${t.hazard}/phase!)` : ''}`,
+      824, 254, 15, '#a5d6a7');
+    const kinds = ['burn', 'poison', 'freeze'].filter((k) => focus.status[k] > 0);
+    text(ctx, kinds.length
+      ? 'Status: ' + kinds.map((k) => `${STATUS_META[k].icon} ${STATUS_META[k].label} ${focus.status[k]}t`).join(' · ')
+      : 'Status: clean',
+      824, 278, 15, kinds.length ? '#ffccbc' : '#8fb3d9', 'left', 800);
+    text(ctx, `★ ${focus.ability.name}`, 824, 304, 19, '#ce93d8', 'left', 900);
+    text(ctx, focus.ability.desc, 824, 328, 14.5, '#d7e6f5');
     if (focus.side === 'player') {
       for (let i = 0; i < focus.ability.maxCd; i++) {
         ctx.fillStyle = i < focus.ability.cd ? '#546e7a' : '#ce93d8';
-        ctx.beginPath(); ctx.arc(830 + i * 22, 364, 7.5, 0, 7); ctx.fill();
+        ctx.beginPath(); ctx.arc(830 + i * 22, 352, 7.5, 0, 7); ctx.fill();
       }
       text(ctx, focus.ability.cd > 0 ? `ready in ${focus.ability.cd} round${focus.ability.cd > 1 ? 's' : ''}` : 'READY (Q)',
-        830 + focus.ability.maxCd * 22 + 8, 365, 14.5, focus.ability.cd > 0 ? '#8fb3d9' : '#69f0ae', 'left', 800);
+        830 + focus.ability.maxCd * 22 + 8, 353, 14.5, focus.ability.cd > 0 ? '#8fb3d9' : '#69f0ae', 'left', 800);
     }
   }
-  // Combat forecast: selected hero vs hovered / staged enemy.
+  // Forecast box, or the fireball blast preview while targeting.
   const target = state.units.find((u) => u.id === state.forecastTargetId && u.hp > 0);
-  if (sel && target && sel.side === 'player' && target.side === 'enemy') {
-    const opts = state.mode === 'ability' && sel.cls === 'Archer' ? { ignoreCover: true, bonusDamage: 4 } : {};
-    const f = forecast(state.units, sel, target, opts);
-    roundRect(ctx, 816, 384, 428, 104, 10);
+  const blastPreview = sel && state.mode === 'ability' && state.abilitySpec && state.abilitySpec.aoe && state.hover;
+  if (blastPreview) {
+    const w = weatherForRound(state.round);
+    const base = 9 + (w.id === 'storm' ? 3 : w.id === 'rain' ? -3 : 0);
+    const caught = state.units.filter((u) => u.hp > 0
+      && Math.abs(u.x - state.hover.x) <= 1 && Math.abs(u.y - state.hover.y) <= 1);
+    roundRect(ctx, 816, 376, 428, 116, 10);
+    ctx.fillStyle = 'rgba(94,45,20,0.88)'; ctx.fill();
+    ctx.strokeStyle = '#ffb74d'; ctx.lineWidth = 2; ctx.stroke();
+    text(ctx, `🔥 FIREBALL BLAST 3×3 · base ${base}${w.id === 'storm' ? ' (storm +3)' : w.id === 'rain' ? ' (rain -3, no burn)' : ''}`,
+      830, 396, 17.5, '#ffe0b2', 'left', 900);
+    if (!caught.length) text(ctx, 'Catches nobody — scorched earth only.', 830, 426, 15.5, '#fff');
+    caught.slice(0, 3).forEach((u, i) => {
+      const dmg = Math.max(1, base - u.armor);
+      text(ctx, `${u.side === 'player' ? '⚠ FRIENDLY ' : ''}${u.name}: ${dmg} dmg${w.id === 'rain' ? '' : ' + 🔥 BURN'}`,
+        830, 422 + i * 21, 15.5, u.side === 'player' ? '#ff8a80' : '#ffffff', 'left', 800);
+    });
+    if (caught.length > 3) text(ctx, `…and ${caught.length - 3} more in the blast`, 830, 422 + 3 * 21, 14.5, '#ffe0b2');
+  } else if (sel && target && sel.side === 'player' && target.side === 'enemy') {
+    const f = forecast(state.units, sel, target, forecastOpts(state, sel));
+    roundRect(ctx, 816, 376, 428, 116, 10);
     ctx.fillStyle = 'rgba(94,35,35,0.85)'; ctx.fill();
     ctx.strokeStyle = '#ff8a65'; ctx.lineWidth = 2; ctx.stroke();
-    text(ctx, `⚔ FORECAST  ${sel.name} → ${target.name}`, 830, 406, 18, '#ffccbc', 'left', 900);
-    text(ctx, `${f.hit}% hit · ${f.damage} dmg${f.lethal ? ' · LETHAL!' : ''}`, 830, 434, 21, '#ffffff', 'left', 900);
-    text(ctx, f.counter ? `Counter: ${f.counter.hit}% · ${f.counter.damage} dmg` : 'No counterattack', 1030, 434, 16, '#ffab91', 'left', 700);
-    text(ctx, f.reasons.length ? f.reasons.join(' · ') : 'Open ground — no modifiers', 830, 464, 15, '#ffe0b2');
+    text(ctx, `⚔ FORECAST  ${sel.name} → ${target.name}`, 830, 396, 18, '#ffccbc', 'left', 900);
+    text(ctx, `${f.hit}% hit · ${f.damage} dmg${f.lethal ? ' · LETHAL!' : ''}`, 830, 424, 20, '#ffffff', 'left', 900);
+    text(ctx, f.counter ? `Counter ${f.counter.hit}% · ${f.counter.damage}` : 'No counter',
+      1232, 424, 15, '#ffab91', 'right', 700);
+    const reasons = f.reasons.length ? f.reasons : ['Open ground — no modifiers'];
+    const joined = reasons.join(' · ');
+    if (joined.length <= 54) {
+      text(ctx, joined, 830, 454, 15, '#ffe0b2');
+    } else {
+      const mid = Math.ceil(reasons.length / 2);
+      text(ctx, reasons.slice(0, mid).join(' · '), 830, 450, 15, '#ffe0b2');
+      text(ctx, reasons.slice(mid).join(' · '), 830, 472, 15, '#ffe0b2');
+    }
   } else {
-    text(ctx, 'Click a hero, blue tiles = move, red ring = attack range.', 824, 404, 15.5, '#cfe3f5');
-    text(ctx, 'Hover an enemy in range for the damage forecast.', 824, 430, 15.5, '#cfe3f5');
-    text(ctx, 'Forest = cover · Hill = +dmg · Flank = +hit · Bridge = chokepoint', 824, 464, 15, '#a5d6a7');
+    text(ctx, 'Click a hero: blue = move · red = attack · magenta = threat', 824, 396, 14.5, '#cfe3f5');
+    text(ctx, 'Ally beside a foe = 🔗 LINK +3 dmg + 2-dmg chip strike', 824, 422, 15, '#ffe0b2');
+    text(ctx, '🔥 burn · ☠ poison · ❄ freeze · 🌧 rain · 🌋 storm · 🌫 fog', 824, 448, 15, '#cfe3f5');
+    text(ctx, 'Hover an enemy in range for the damage forecast.', 824, 474, 15, '#cfe3f5');
   }
   const canAct = sel && state.phase === 'player' && !sel.acted;
   button(ctx, UI.abilityBtn, sel ? `★ ${sel.ability.name}` : '★ Ability',
@@ -317,12 +565,24 @@ function drawSidePanel(ctx, state) {
   button(ctx, UI.waitBtn, 'Wait', { disabled: !canAct, size: 18 });
   button(ctx, UI.endBtn, state.phase === 'enemy' ? 'Enemy is moving…' : 'END TURN  (E)',
     { disabled: state.phase !== 'player', hot: state.phase === 'player', size: 21 });
-  // Legend + combat log.
+  // Objective tracker + boss bar + combat log.
   panel(ctx, UI.panelX, 632, UI.panelW, 146);
-  text(ctx, '🌲 Forest cover −20% hit   ⛰ Hill +2 dmg   🌉 Bridge chokepoint', 816, 650, 13.5, '#cfe3f5');
-  text(ctx, '🔥 Ember Shrine (top-right): end a hero’s turn there to seize it', 816, 672, 14.5, '#ffccbc');
-  text(ctx, 'COMBAT LOG', 816, 698, 13.5, '#8fb3d9', 'left', 800);
-  state.log.slice(-3).forEach((line, i) => text(ctx, '• ' + line, 816, 720 + i * 19, 15, '#e8f1fa'));
+  const heroesStanding = alive(state.units, 'player').length;
+  const boss = state.units.find((u) => u.boss);
+  text(ctx, '🎯 OBJECTIVES', 816, 650, 14, '#8fb3d9', 'left', 900);
+  text(ctx, `Raiders defeated ${state.kills}/${RAIDER_TOTAL}${state.waveSpawned ? ' (wave 2 in)' : ' (wave 2 at round 3)'}`,
+    816, 672, 14.5, '#e8f1fa', 'left', 700);
+  hpBar(ctx, 1052, 668, 150, state.kills / RAIDER_TOTAL, 8);
+  text(ctx, `☐ Seize the 🔥 Ember Shrine   ·   Heroes standing ${heroesStanding}/${HERO_COUNT}`,
+    816, 694, 14.5, '#e8f1fa', 'left', 700);
+  if (boss) {
+    text(ctx, boss.hp > 0 ? `👑 GORATH ${boss.enraged ? '⚠ PHASE 2' : 'phase 1 at half HP'}` : '👑 GORATH defeated!',
+      816, 716, 14.5, boss.enraged && boss.hp > 0 ? '#ff8a80' : '#e8f1fa', 'left', 800);
+    hpBar(ctx, 1052, 712, 150, Math.max(0, boss.hp) / boss.maxHp, 8);
+    text(ctx, `${Math.max(0, boss.hp)}/${boss.maxHp}`, 1212, 716, 13, '#fff', 'left', 800);
+  }
+  state.log.slice(-2).forEach((line, i) =>
+    text(ctx, '• ' + line, 816, 740 + i * 20, 14.5, '#cfe3f5'));
 }
 
 export function draw(ctx, state, now) {
@@ -331,7 +591,6 @@ export function draw(ctx, state, now) {
   drawBoard(ctx, state, now);
   const sorted = state.units.slice().sort((a, b) => a.py - b.py);
   for (const u of sorted) drawUnit(ctx, u, state, now);
-  // Projectiles + particles + floating combat text.
   for (const s of state.shots) {
     const t = Math.min(1, (now - s.t0) / 260);
     const x = s.x1 + (s.x2 - s.x1) * t, y = s.y1 + (s.y2 - s.y1) * t - Math.sin(t * Math.PI) * 26;
@@ -339,32 +598,30 @@ export function draw(ctx, state, now) {
   }
   for (const p of state.particles) {
     const t = (now - p.t0) / p.life;
-    if (t > 1) continue;
+    if (t > 1 || t < 0) continue;
     ctx.globalAlpha = 1 - t; ctx.fillStyle = p.color;
     ctx.beginPath(); ctx.arc(p.x + p.vx * t * 60, p.y + p.vy * t * 60 + t * t * 40, p.r * (1 - t * 0.5), 0, 7); ctx.fill();
     ctx.globalAlpha = 1;
   }
   for (const f of state.floaters) {
-    const t = (now - f.t0) / 1400;
+    const t = Math.max(0, (now - f.t0) / 1400);
     if (t > 1) continue;
     ctx.globalAlpha = 1 - t * t;
-    ctx.font = `900 ${f.size}px ${FONT}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.lineWidth = 5; ctx.strokeStyle = 'rgba(8,14,22,0.9)';
-    ctx.strokeText(f.text, f.x, f.y - t * 52);
-    ctx.fillStyle = f.color; ctx.fillText(f.text, f.x, f.y - t * 52);
+    outlinedText(ctx, f.text, f.x, f.y - t * 52, f.size, f.color, 'center', 900);
     ctx.globalAlpha = 1;
   }
   drawSidePanel(ctx, state);
-  text(ctx, 'Mouse: select / move / attack · Arrows+Enter: cursor · Tab: hero · Q: ability · E: end turn',
-    20, 752, 15.5, '#8fb3d9');
-  text(ctx, state.hint || '', 20, 778, 16.5, '#ffd54f', 'left', 700);
-  // Phase banner.
+  text(ctx, '🌲 cover −20% · ⛰🏰 high +2 · 🌋 lava burns 4 · 🟪 threat (T) · 🔗 link +3 · 🔥☠❄ status ticks each phase',
+    20, 734, 13.5, '#8fb3d9');
+  text(ctx, 'Mouse: select / move / attack · Arrows+Enter: cursor · Tab: hero · Q: ability · T: threat · E: end turn',
+    20, 756, 14.5, '#8fb3d9');
+  text(ctx, state.hint || '', 20, 780, 15.5, '#ffd54f', 'left', 700);
   if (state.banner && now < state.banner.until) {
     const remain = state.banner.until - now;
     ctx.globalAlpha = Math.min(1, remain / 350);
-    ctx.fillStyle = 'rgba(8,14,22,0.55)'; ctx.fillRect(0, 330, 1280, 118);
-    text(ctx, state.banner.text, 640, 372, 52, state.banner.color, 'center', 900);
-    text(ctx, state.banner.sub, 640, 420, 20, '#e8f1fa', 'center', 700);
+    ctx.fillStyle = 'rgba(8,14,22,0.58)'; ctx.fillRect(20, 318, BOARD_W, 104);
+    text(ctx, state.banner.text, 400, 356, 46, state.banner.color, 'center', 900);
+    text(ctx, state.banner.sub, 400, 398, 18, '#e8f1fa', 'center', 700);
     ctx.globalAlpha = 1;
   }
   if (state.phase === 'won' || state.phase === 'lost') drawEndScreen(ctx, state);
@@ -372,21 +629,24 @@ export function draw(ctx, state, now) {
 
 function drawEndScreen(ctx, state) {
   const won = state.phase === 'won';
-  ctx.fillStyle = 'rgba(6,10,18,0.72)'; ctx.fillRect(0, 0, 1280, 800);
-  panel(ctx, 340, 150, 600, 470, won ? 'rgba(24,44,32,0.97)' : 'rgba(48,24,24,0.97)');
-  text(ctx, won ? '🏆 VICTORY!' : '💀 DEFEAT', 640, 222, 58, won ? '#ffd54f' : '#ff8a80', 'center', 900);
+  ctx.fillStyle = 'rgba(6,10,18,0.62)'; ctx.fillRect(0, 0, 1280, 800);
+  panel(ctx, 330, 118, 620, 540, won ? 'rgba(24,44,32,0.97)' : 'rgba(48,24,24,0.97)');
+  text(ctx, won ? '🏆 VICTORY!' : '💀 DEFEAT', 640, 186, 56, won ? '#ffd54f' : '#ff8a80', 'center', 900);
   text(ctx, won ? 'The Ember Shrine burns bright again.' : 'The raiders keep the shrine… this time.',
-    640, 276, 20, '#e8f1fa', 'center', 700);
-  const standing = state.units.filter((u) => u.side === 'player' && u.hp > 0).length;
+    640, 238, 20, '#e8f1fa', 'center', 700);
+  const standing = alive(state.units, 'player').length;
   const rows = [
-    ['Rounds taken', String(state.round)],
-    ['Heroes standing', `${standing} / 4`],
-    ['Raiders defeated', `${state.kills} / 6`],
-    ['Rating', won ? (standing === 4 && state.round <= 6 ? '★★★ Ember Legend' : standing >= 3 ? '★★ Shrine Warden' : '★ Pyrrhic Win') : '—'],
+    ['Rounds taken (weather survived)', String(state.round)],
+    ['Heroes standing', `${standing} / ${HERO_COUNT}`],
+    ['Raiders defeated (2 waves)', `${state.kills} / ${RAIDER_TOTAL}`],
+    ['🔗 Link attacks landed', String(state.stats.links)],
+    ['🔥☠❄ Statuses inflicted', String(state.stats.statuses)],
+    ['Rating', won ? (standing === HERO_COUNT && state.round <= 6 ? '★★★ Ember Legend'
+      : standing >= 4 ? '★★ Shrine Warden' : '★ Pyrrhic Win') : '—'],
   ];
   rows.forEach(([k, v], i) => {
-    text(ctx, k, 440, 340 + i * 48, 20, '#8fb3d9');
-    text(ctx, v, 840, 340 + i * 48, 22, '#ffffff', 'right', 900);
+    text(ctx, k, 420, 292 + i * 44, 19, '#8fb3d9');
+    text(ctx, v, 860, 292 + i * 44, 21, '#ffffff', 'right', 900);
   });
   button(ctx, UI.againBtn, '▶  PLAY AGAIN', { hot: true, size: 23 });
 }

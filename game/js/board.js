@@ -1,23 +1,27 @@
-// board.js — the Ember Shrine map: terrain, movement costs, reachability.
-// One job: everything about tiles. Units and combat live elsewhere.
+// board.js — the Ember Shrine map v2: eleven terrain kinds, movement
+// costs, reachability, enemy threat range. One job: everything tiles.
 
 export const COLS = 10;
 export const ROWS = 8;
 export const TILE = 76;
 export const BOARD_X = 20;
 export const BOARD_Y = 112;
+export const BOARD_W = COLS * TILE;
+export const BOARD_H = ROWS * TILE;
 
 // Terrain legend: . plain · F forest cover · ^ hill high ground
-// ~ river (blocked) · B bridge over the river · # rock (blocked) · S shrine
+// ~ river (blocked) · B bridge · w ford (slow crossing) · # rock
+// T fort (cover + high) · M marsh (slow, some cover) · L lava vent
+// (standing there burns) · S Ember Shrine (seize to win)
 const MAP = [
   '..F..~.F.S',
-  '.F...~.^#.',
-  '..^..~..F.',
+  '.F.^.~.^#.',
+  '..^..~T.F.',
   '.F...B..^.',
-  '..F..~.F..',
-  '.^...~...F',
-  '..F..~.#..',
-  '.F...~..F.',
+  '..F..~.L..',
+  '.^...~M.F.',
+  '..F..w.#..',
+  '.F...~..L.',
 ];
 
 export const TERRAIN = {
@@ -26,7 +30,11 @@ export const TERRAIN = {
   '^': { name: 'Hill', cost: 2, cover: 0, high: true },
   '~': { name: 'River', cost: Infinity, cover: 0, high: false },
   B: { name: 'Bridge', cost: 1, cover: 0, high: false },
+  w: { name: 'Ford', cost: 2, cover: 0, high: false },
   '#': { name: 'Rock', cost: Infinity, cover: 0, high: false },
+  T: { name: 'Fort', cost: 2, cover: 20, high: true },
+  M: { name: 'Marsh', cost: 3, cover: 10, high: false },
+  L: { name: 'Lava Vent', cost: 1, cover: 0, high: false, hazard: 4 },
   S: { name: 'Ember Shrine', cost: 1, cover: 10, high: true },
 };
 
@@ -92,4 +100,22 @@ export function ringAround(cx, cy, rMin, rMax) {
     if (d >= rMin && d <= rMax) tiles.push({ x, y });
   }
   return tiles;
+}
+
+// Threat overlay: every tile any living enemy could attack next phase —
+// its reachable stands expanded by its attack ring. Frozen enemies
+// threaten nothing. This is the magenta danger wash on the board.
+export function threatTiles(units) {
+  const danger = new Map();
+  for (const e of units) {
+    if (e.hp <= 0 || e.side !== 'enemy' || (e.status && e.status.freeze > 0)) continue;
+    const stands = [{ x: e.x, y: e.y }, ...reachableTiles(e, units).values()];
+    for (const s of stands) {
+      for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+        const d = manhattan(s.x, s.y, x, y);
+        if (d >= e.rMin && d <= e.rMax) danger.set(key(x, y), { x, y });
+      }
+    }
+  }
+  return danger;
 }
