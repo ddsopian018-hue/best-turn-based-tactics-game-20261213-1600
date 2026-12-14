@@ -1,10 +1,11 @@
-// render.js — every pixel v2: board, eleven terrains, weather overlay,
-// threat wash, link lines, telegraphs, status badges, objective tracker,
-// forecast + blast preview, banners, victory screen. One job: draw state.
+// render.js — every pixel v3: 3 campaign maps, thirteen terrains, weather
+// overlay, threat wash, link lines, telegraphs, status badges, campaign
+// tracker + relic draft screen, forecast + blast preview, banners,
+// campaign victory screen. One job: draw state.
 
-import { BOARD_H, BOARD_W, BOARD_X, BOARD_Y, COLS, ROWS, TILE, attackRing, ringAround, terrainAt, terrainInfo, threatTiles } from './board.js';
-import { STATUS_META, WEATHERS, forecast, linkAlly, weatherForRound } from './combat.js';
-import { HERO_COUNT, RAIDER_TOTAL, alive, turnOrder } from './units.js';
+import { BOARD_H, BOARD_W, BOARD_X, BOARD_Y, COLS, MAPS, ROWS, TILE, attackRing, currentMap, gateTile, ringAround, terrainAt, terrainInfo, threatTiles } from './board.js';
+import { RELIC_POOL, STATUS_META, WEATHERS, forecast, linkAlly, linkBonus, linkChip, weatherForRound } from './combat.js';
+import { CAMPAIGN_RAIDERS, HERO_COUNT, MAP_RAIDERS, alive, turnOrder } from './units.js';
 import { isMuted } from './audio.js';
 
 export const UI = {
@@ -17,6 +18,8 @@ export const UI = {
   againBtn: { x: 490, y: 578, w: 300, h: 58 },
 };
 export const inRect = (p, r) => p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+// Relic draft cards (shared geometry: main.js hit-tests these rects).
+export const RELIC_CARDS = [0, 1, 2].map((i) => ({ x: 150 + i * 340, y: 300, w: 300, h: 260 }));
 
 const FONT = '"Segoe UI", system-ui, sans-serif';
 function text(ctx, s, x, y, size, color, align = 'left', weight = 600) {
@@ -58,6 +61,7 @@ function hpBar(ctx, x, y, w, frac, h = 9) {
 const TILE_FILL = {
   '.': '#3d5a3a', F: '#2c4a2e', '^': '#6b5a43', '~': '#1d5f7a', B: '#8a6a45',
   '#': '#4a4f57', S: '#7a4a1d', T: '#5d5a4a', M: '#33503e', L: '#3a2a28', w: '#2a6a7a',
+  R: '#3a3a5e', G: '#5e3a1d',
 };
 
 function drawTerrainIcon(ctx, ch, cx, cy, now) {
@@ -136,6 +140,31 @@ function drawTerrainIcon(ctx, ch, cx, cy, now) {
     g.addColorStop(0, '#fff3c4'); g.addColorStop(0.5, '#ffb300'); g.addColorStop(1, 'rgba(255,110,0,0)');
     ctx.fillStyle = g; ctx.beginPath(); ctx.arc(0, -2, 16, 0, 7); ctx.fill();
     outlinedText(ctx, '🔥 SHRINE', 0, 30, 10.5, '#ffccbc');
+  } else if (ch === 'R') { // rune circle: glowing ring + glyphs
+    const pulse = 0.7 + 0.3 * Math.sin(now / 260 + cx);
+    ctx.strokeStyle = `rgba(149,117,205,${pulse})`; ctx.lineWidth = 3.5;
+    ctx.beginPath(); ctx.ellipse(0, 4, 27, 19, 0, 0, 7); ctx.stroke();
+    ctx.strokeStyle = 'rgba(206,147,216,0.65)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.ellipse(0, 4, 18, 12, 0, 0, 7); ctx.stroke();
+    text(ctx, '✨', 0, 2, 20, '#e1bee7', 'center', 900);
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2 + now / 2400;
+      ctx.fillStyle = '#ce93d8';
+      ctx.beginPath(); ctx.arc(Math.cos(a) * 27, 4 + Math.sin(a) * 19, 2.6, 0, 7); ctx.fill();
+    }
+    outlinedText(ctx, 'RUNE +CD', 0, 30, 10.5, '#d1c4e9');
+  } else if (ch === 'G') { // the Ember Gate: twin towers + ember doors
+    ctx.fillStyle = '#6e5136'; ctx.fillRect(-30, -18, 16, 44); ctx.fillRect(14, -18, 16, 44);
+    ctx.fillStyle = '#8a6a45';
+    for (const ox of [-30, 14]) for (let i = 0; i < 2; i++) ctx.fillRect(ox + i * 9, -26, 7, 10);
+    ctx.fillStyle = '#4e3421'; ctx.fillRect(-14, -8, 28, 34);
+    ctx.strokeStyle = '#2d1d10'; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.moveTo(0, -8); ctx.lineTo(0, 26); ctx.stroke();
+    const g = ctx.createRadialGradient(0, 8, 2, 0, 8, 18);
+    g.addColorStop(0, 'rgba(255,183,77,0.95)'); g.addColorStop(1, 'rgba(255,110,0,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(0, 8, 18, 0, 7); ctx.fill();
+    text(ctx, '🔥', 0, 8, 17, '#fff', 'center', 900);
+    outlinedText(ctx, '🚪 GATE', 0, 33, 10.5, '#ffccbc');
   }
   ctx.restore();
 }
@@ -247,6 +276,15 @@ function drawBoard(ctx, state, now) {
     outlinedText(ctx, state.telegraph.label, BOARD_X + c.x * TILE + TILE / 2,
       Math.min(BOARD_Y + BOARD_H - 14, BOARD_Y + (c.y + 2) * TILE + 16), 17, '#ffd54f');
   }
+  // Ember Gate HP bar floating over the gate tile (map 2).
+  if (state.gateMaxHp > 0) {
+    const gate = gateTile();
+    if (gate) {
+      const gx = Math.max(64, BOARD_X + gate.x * TILE + TILE / 2), gy = BOARD_Y + gate.y * TILE;
+      hpBar(ctx, gx - 30, gy - 16, 60, Math.max(0, state.gateHp) / state.gateMaxHp, 10);
+      outlinedText(ctx, `🚪 ${Math.max(0, state.gateHp)}/${state.gateMaxHp}`, gx, gy - 27, 13, '#ffccbc');
+    }
+  }
   // LINK line: gold dashed thread from the linking ally to the target.
   const target = state.units.find((u) => u.id === state.forecastTargetId && u.hp > 0);
   if (sel && target) {
@@ -257,7 +295,7 @@ function drawBoard(ctx, state, now) {
       ctx.lineDashOffset = -now / 40;
       ctx.beginPath(); ctx.moveTo(link.px, link.py - 16); ctx.lineTo(target.px, target.py - 16); ctx.stroke();
       ctx.setLineDash([]);
-      outlinedText(ctx, '🔗 LINK +3', (link.px + target.px) / 2, Math.min(link.py, target.py) - 82, 16, '#ffd54f');
+      outlinedText(ctx, `🔗 LINK +${linkBonus()}`, (link.px + target.px) / 2, Math.min(link.py, target.py) - 82, 16, '#ffd54f');
       ctx.restore();
     }
   }
@@ -383,6 +421,29 @@ function drawUnit(ctx, u, state, now) {
       ctx.fillStyle = '#ffd54f'; ctx.strokeStyle = '#9a7b12'; ctx.lineWidth = 2;
       ctx.beginPath(); ctx.moveTo(-13, -25); ctx.lineTo(-13, -38); ctx.lineTo(-6, -30); ctx.lineTo(0, -41);
       ctx.lineTo(6, -30); ctx.lineTo(13, -38); ctx.lineTo(13, -25); ctx.closePath(); ctx.fill(); ctx.stroke();
+    } else if (u.shape === 'imp') { // little horns + flame heart: it bursts
+      ctx.fillStyle = u.dark;
+      ctx.beginPath(); ctx.moveTo(-8, -24); ctx.lineTo(-16, -38); ctx.lineTo(-3, -27); ctx.closePath(); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(8, -24); ctx.lineTo(16, -38); ctx.lineTo(3, -27); ctx.closePath(); ctx.fill();
+      const fl = 1 + 0.18 * Math.sin(now / 130 + u.id);
+      ctx.fillStyle = '#ffb300';
+      ctx.beginPath(); ctx.ellipse(0, 6, 7 * fl, 11 * fl, 0, 0, 7); ctx.fill();
+      ctx.fillStyle = '#fff3c4';
+      ctx.beginPath(); ctx.ellipse(0, 9, 3.6 * fl, 6 * fl, 0, 0, 7); ctx.fill();
+      text(ctx, '💥', 0, -38, 13, '#fff', 'center', 900);
+    } else if (u.shape === 'warden') { // hood, lantern, aura ring
+      ctx.strokeStyle = 'rgba(144,202,249,0.55)'; ctx.lineWidth = 3;
+      ctx.setLineDash([6, 6]); ctx.lineDashOffset = -now / 60;
+      ctx.beginPath(); ctx.arc(0, 2, 27, 0, 7); ctx.stroke(); ctx.setLineDash([]);
+      ctx.strokeStyle = u.dark; ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.arc(0, -17, 13, Math.PI * 0.9, Math.PI * 2.1); ctx.stroke();
+      ctx.strokeStyle = '#37474f'; ctx.lineWidth = 3.5;
+      ctx.beginPath(); ctx.moveTo(19, 24); ctx.lineTo(19, -24); ctx.stroke();
+      ctx.fillStyle = '#263238'; roundRect(ctx, 12, -38, 14, 17, 3); ctx.fill();
+      const g = ctx.createRadialGradient(19, -29, 1, 19, -29, 10);
+      g.addColorStop(0, '#b3e5fc'); g.addColorStop(1, 'rgba(129,212,250,0)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(19, -29, 10, 0, 7); ctx.fill();
+      text(ctx, '🛡', 0, 7, 15, '#eceff1', 'center', 900);
     }
   }
   if (u.stance) text(ctx, '🛡', -22, -26, 17, '#fff', 'center');
@@ -405,9 +466,10 @@ function drawUnit(ctx, u, state, now) {
   const topRow = u.y === 0;
   const nameY = topRow ? cy + 58 : cy - 60;
   const by = topRow ? cy + 38 : cy - 50;
-  outlinedText(ctx, u.name, cx, nameY, u.boss ? 13 : 11.5,
-    u.side === 'player' ? '#b2f5e8' : '#ffcdd2');
-  if (u.enraged) outlinedText(ctx, '⚠ PHASE 2', cx, topRow ? cy + 74 : cy - 76, 13, '#ff5252');
+  outlinedText(ctx, u.side === 'player' && u.level > 1 ? `${u.name} Lv${u.level}` : u.name,
+    cx, nameY, u.boss ? 13 : 11.5, u.side === 'player' ? '#b2f5e8' : '#ffcdd2');
+  if (u.phase3) outlinedText(ctx, '⚠ PHASE 3 — NOVA', cx, topRow ? cy + 74 : cy - 76, 13, '#ff1744');
+  else if (u.enraged) outlinedText(ctx, '⚠ PHASE 2', cx, topRow ? cy + 74 : cy - 76, 13, '#ff5252');
   ctx.fillStyle = u.dark; ctx.beginPath(); ctx.arc(cx - 24, cy + 22, 11, 0, 7); ctx.fill();
   ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.6; ctx.stroke();
   text(ctx, u.icon, cx - 24, cy + 23, 14, '#fff', 'center', 900);
@@ -434,17 +496,23 @@ function drawHeader(ctx, state) {
   ctx.fillStyle = g; ctx.fillRect(0, 0, 1280, 104);
   const w = weatherForRound(state.round);
   const next = WEATHERS[state.round % WEATHERS.length];
-  text(ctx, '🔥 EMBERFALL TACTICS v2', 20, 28, 29, '#ffb74d', 'left', 900);
-  text(ctx, 'Objective: defeat 9 raiders (2 waves) — or seize the Ember Shrine', 20, 60, 16, '#cfe3f5');
-  text(ctx, `${w.icon} ${w.name}: ${w.desc}   ·   next ${next.icon} ${next.name}`,
-    20, 88, 15, '#ffd54f', 'left', 800);
-  const phaseLabel = state.phase === 'player' ? 'PLAYER PHASE' : state.phase === 'enemy' ? 'ENEMY PHASE' : '';
+  const map = currentMap();
+  text(ctx, '🔥 EMBERFALL TACTICS v3 — 3-MAP CAMPAIGN', 20, 28, 20.5, '#ffb74d', 'left', 900);
+  const cleared = state.phase === 'won' ? 3 : state.phase === 'relic' ? state.mapIndex + 1 : state.mapIndex;
+  const nodes = MAPS.map((m, i) =>
+    `${i < cleared ? '✅' : i === state.mapIndex ? '▶' : '🔒'} ${i + 1} ${m.name}`).join('  →  ');
+  text(ctx, nodes, 20, 58, 15, '#cfe3f5', 'left', 800);
+  text(ctx, `🎯 ${map.objectiveText}`, 20, 82, 14.5, '#ffd54f', 'left', 800);
+  const phaseLabel = state.phase === 'player' ? 'PLAYER PHASE'
+    : state.phase === 'enemy' ? 'ENEMY PHASE'
+    : state.phase === 'relic' ? '🎁 RELIC DRAFT' : '';
   if (phaseLabel) {
     roundRect(ctx, 556, 12, 200, 38, 9);
-    ctx.fillStyle = state.phase === 'player' ? '#14604e' : '#7f1d1d'; ctx.fill();
+    ctx.fillStyle = state.phase === 'player' ? '#14604e' : state.phase === 'relic' ? '#5e35a8' : '#7f1d1d'; ctx.fill();
     text(ctx, phaseLabel, 656, 32, 19, '#fff', 'center', 900);
   }
-  text(ctx, `Round ${state.round} · ${w.icon}`, 656, 72, 19, '#ffd54f', 'center', 900);
+  text(ctx, `Round ${state.round} · ${w.icon} ${w.name}`, 656, 66, 17, '#ffd54f', 'center', 900);
+  text(ctx, `${w.desc} · next ${next.icon}`, 656, 88, 12.5, '#8fb3d9', 'center', 700);
   button(ctx, UI.muteBtn, isMuted() ? '🔇' : '🔊', { size: 19 });
   button(ctx, UI.restartBtn, '↻', { size: 22 });
   text(ctx, 'TURN ORDER (by speed)', 778, 20, 13, '#8fb3d9', 'left', 800);
@@ -485,7 +553,7 @@ function drawSidePanel(ctx, state) {
     ctx.lineWidth = 3.5; ctx.stroke();
     text(ctx, focus.icon, 848, 151, 27, '#12202f', 'center', 900);
     text(ctx, focus.name, 886, 138, 24, '#ffffff', 'left', 900);
-    text(ctx, `${focus.cls} · ${focus.side === 'player' ? 'Hero' : 'Raider'}${focus.boss ? (focus.enraged ? ' · BOSS PHASE 2' : ' · BOSS') : ''}`,
+    text(ctx, `${focus.cls} · ${focus.side === 'player' ? `Hero Lv${focus.level}` : 'Raider'}${focus.boss ? (focus.phase3 ? ' · BOSS PHASE 3' : focus.enraged ? ' · BOSS PHASE 2' : ' · BOSS (3 phases)') : ''}${focus.gateHunter ? ' · 🚪 gate-hunter' : ''}`,
       886, 165, 15.5, focus.enraged ? '#ff8a80' : '#8fb3d9');
     const rows = [
       ['HP', `${focus.hp} / ${focus.maxHp}`], ['Move', String(focus.move)],
@@ -540,7 +608,8 @@ function drawSidePanel(ctx, state) {
     roundRect(ctx, 816, 376, 428, 116, 10);
     ctx.fillStyle = 'rgba(94,35,35,0.85)'; ctx.fill();
     ctx.strokeStyle = '#ff8a65'; ctx.lineWidth = 2; ctx.stroke();
-    text(ctx, `⚔ FORECAST  ${sel.name} → ${target.name}`, 830, 396, 18, '#ffccbc', 'left', 900);
+    const fTitle = `⚔ FORECAST  ${sel.name} → ${target.name}`;
+    text(ctx, fTitle, 830, 396, fTitle.length > 40 ? 15 : 18, '#ffccbc', 'left', 900);
     text(ctx, `${f.hit}% hit · ${f.damage} dmg${f.lethal ? ' · LETHAL!' : ''}`, 830, 424, 20, '#ffffff', 'left', 900);
     text(ctx, f.counter ? `Counter ${f.counter.hit}% · ${f.counter.damage}` : 'No counter',
       1232, 424, 15, '#ffab91', 'right', 700);
@@ -555,9 +624,9 @@ function drawSidePanel(ctx, state) {
     }
   } else {
     text(ctx, 'Click a hero: blue = move · red = attack · magenta = threat', 824, 396, 14.5, '#cfe3f5');
-    text(ctx, 'Ally beside a foe = 🔗 LINK +3 dmg + 2-dmg chip strike', 824, 422, 15, '#ffe0b2');
-    text(ctx, '🔥 burn · ☠ poison · ❄ freeze · 🌧 rain · 🌋 storm · 🌫 fog', 824, 448, 15, '#cfe3f5');
-    text(ctx, 'Hover an enemy in range for the damage forecast.', 824, 474, 15, '#cfe3f5');
+    text(ctx, `Ally beside a foe = 🔗 LINK +${linkBonus()} dmg + ${linkChip()}-dmg chip strike`, 824, 422, 15, '#ffe0b2');
+    text(ctx, '💥 Imps explode · 🛡 Warden aura -2 · ✨ rune +CD', 824, 448, 15, '#ffccbc');
+    text(ctx, '🔥 burn · ☠ poison · ❄ freeze · 🌧 rain · 🌋 storm · 🌫 fog', 824, 474, 15, '#cfe3f5');
   }
   const canAct = sel && state.phase === 'player' && !sel.acted;
   button(ctx, UI.abilityBtn, sel ? `★ ${sel.ability.name}` : '★ Ability',
@@ -565,24 +634,39 @@ function drawSidePanel(ctx, state) {
   button(ctx, UI.waitBtn, 'Wait', { disabled: !canAct, size: 18 });
   button(ctx, UI.endBtn, state.phase === 'enemy' ? 'Enemy is moving…' : 'END TURN  (E)',
     { disabled: state.phase !== 'player', hot: state.phase === 'player', size: 21 });
-  // Objective tracker + boss bar + combat log.
+  // Campaign tracker: map progress, objective bar, relics, combat log.
   panel(ctx, UI.panelX, 632, UI.panelW, 146);
   const heroesStanding = alive(state.units, 'player').length;
   const boss = state.units.find((u) => u.boss);
-  text(ctx, '🎯 OBJECTIVES', 816, 650, 14, '#8fb3d9', 'left', 900);
-  text(ctx, `Raiders defeated ${state.kills}/${RAIDER_TOTAL}${state.waveSpawned ? ' (wave 2 in)' : ' (wave 2 at round 3)'}`,
+  const map = currentMap();
+  const heroLevel = state.heroes[0] ? state.heroes[0].level : 1;
+  text(ctx, `🗺 CAMPAIGN ${state.mapIndex + 1}/3 · ${map.name} · heroes Lv${heroLevel}`, 816, 650, 14, '#8fb3d9', 'left', 900);
+  const mapTotal = MAP_RAIDERS[state.mapIndex];
+  text(ctx, `Raiders ${state.kills}/${mapTotal} · campaign ${state.stats.totalKills}/${CAMPAIGN_RAIDERS}${state.mapIndex < 2 && !state.waveSpawned ? ' · wave 2 rnd 3' : ''}`,
     816, 672, 14.5, '#e8f1fa', 'left', 700);
-  hpBar(ctx, 1052, 668, 150, state.kills / RAIDER_TOTAL, 8);
-  text(ctx, `☐ Seize the 🔥 Ember Shrine   ·   Heroes standing ${heroesStanding}/${HERO_COUNT}`,
-    816, 694, 14.5, '#e8f1fa', 'left', 700);
-  if (boss) {
-    text(ctx, boss.hp > 0 ? `👑 GORATH ${boss.enraged ? '⚠ PHASE 2' : 'phase 1 at half HP'}` : '👑 GORATH defeated!',
-      816, 716, 14.5, boss.enraged && boss.hp > 0 ? '#ff8a80' : '#e8f1fa', 'left', 800);
-    hpBar(ctx, 1052, 712, 150, Math.max(0, boss.hp) / boss.maxHp, 8);
-    text(ctx, `${Math.max(0, boss.hp)}/${boss.maxHp}`, 1212, 716, 13, '#fff', 'left', 800);
+  hpBar(ctx, 1112, 668, 90, state.kills / mapTotal, 8);
+  if (map.objective === 'defend') {
+    text(ctx, `🚪 Gate ${Math.max(0, state.gateHp)}/${state.gateMaxHp} HP · survive ${Math.min(state.round, map.surviveRounds)}/${map.surviveRounds} rounds`,
+      816, 694, 14.5, state.gateHp <= 12 ? '#ff8a80' : '#e8f1fa', 'left', 800);
+    hpBar(ctx, 1112, 690, 90, Math.max(0, state.gateHp) / state.gateMaxHp, 8);
+  } else if (map.objective === 'boss' && boss) {
+    text(ctx, boss.hp > 0
+      ? `👑 GORATH ${boss.phase3 ? '⚠ PHASE 3 — NOVA' : boss.enraged ? '⚠ PHASE 2' : 'phase 2 at half HP'}`
+      : '👑 GORATH defeated!',
+      816, 694, 14.5, boss.enraged && boss.hp > 0 ? '#ff8a80' : '#e8f1fa', 'left', 800);
+    hpBar(ctx, 1112, 690, 90, Math.max(0, boss.hp) / boss.maxHp, 8);
+    text(ctx, `${Math.max(0, boss.hp)}/${boss.maxHp}`, 1208, 694, 12.5, '#fff', 'left', 800);
+  } else {
+    text(ctx, `☐ Seize the 🔥 Ember Shrine   ·   Heroes standing ${heroesStanding}/${HERO_COUNT}`,
+      816, 694, 14.5, '#e8f1fa', 'left', 700);
   }
+  const owned = state.relics.map((id) => RELIC_POOL.find((r) => r.id === id)).filter(Boolean);
+  text(ctx, owned.length
+    ? '🎁 Relics: ' + owned.map((r) => `${r.icon} ${r.name}`).join(' · ')
+    : '🎁 Relics: none yet — clear this map to draft 1 of 3!',
+    816, 716, 14.5, '#ce93d8', 'left', 800);
   state.log.slice(-2).forEach((line, i) =>
-    text(ctx, '• ' + line, 816, 740 + i * 20, 14.5, '#cfe3f5'));
+    text(ctx, '• ' + (line.length > 56 ? line.slice(0, 55) + '…' : line), 816, 740 + i * 20, 14.5, '#cfe3f5'));
 }
 
 export function draw(ctx, state, now) {
@@ -611,9 +695,9 @@ export function draw(ctx, state, now) {
     ctx.globalAlpha = 1;
   }
   drawSidePanel(ctx, state);
-  text(ctx, '🌲 cover −20% · ⛰🏰 high +2 · 🌋 lava burns 4 · 🟪 threat (T) · 🔗 link +3 · 🔥☠❄ status ticks each phase',
+  text(ctx, `🌲 cover −20% · ⛰ high +2 · 🌋 lava 4 · ✨ rune +CD · 🟪 threat (T) · 🔗 link +${linkBonus()} · 💥 imps burst · 🛡 aura -2`,
     20, 734, 13.5, '#8fb3d9');
-  text(ctx, 'Mouse: select / move / attack · Arrows+Enter: cursor · Tab: hero · Q: ability · T: threat · E: end turn',
+  text(ctx, 'Mouse: select / move / attack · Arrows+Enter: cursor · Tab: hero · Q: ability · T: threat · E: end turn · 1-3: relic draft',
     20, 756, 14.5, '#8fb3d9');
   text(ctx, state.hint || '', 20, 780, 15.5, '#ffd54f', 'left', 700);
   if (state.banner && now < state.banner.until) {
@@ -624,29 +708,75 @@ export function draw(ctx, state, now) {
     text(ctx, state.banner.sub, 400, 398, 18, '#e8f1fa', 'center', 700);
     ctx.globalAlpha = 1;
   }
+  if (state.phase === 'relic') drawRelicDraft(ctx, state, now);
   if (state.phase === 'won' || state.phase === 'lost') drawEndScreen(ctx, state);
+}
+
+// Between maps: level-up banner, 3 relic cards, next-map preview.
+function drawRelicDraft(ctx, state, now) {
+  ctx.fillStyle = 'rgba(6,10,18,0.72)'; ctx.fillRect(0, 0, 1280, 800);
+  const next = MAPS[state.mapIndex + 1];
+  text(ctx, `🏆 MAP ${state.mapIndex + 1}/3 CLEARED — ${currentMap().name}!`, 640, 120, 40, '#ffd54f', 'center', 900);
+  text(ctx, `⭐ Heroes LEVEL UP to Lv${state.heroes[0].level + 1}: +3 max HP, +1 power, fully rested (fallen wake at half HP)`,
+    640, 166, 19, '#69f0ae', 'center', 800);
+  text(ctx, '🎁 Draft 1 relic of 3 — click a card or press 1 · 2 · 3', 640, 202, 20, '#ce93d8', 'center', 900);
+  const owned = state.relics.map((id) => RELIC_POOL.find((r) => r.id === id)).filter(Boolean);
+  if (owned.length) {
+    text(ctx, 'Already carried: ' + owned.map((r) => `${r.icon} ${r.name}`).join(' · '),
+      640, 234, 16, '#b39ddb', 'center', 700);
+  }
+  (state.draft || []).forEach((relic, i) => {
+    const r = RELIC_CARDS[i];
+    const glow = 0.5 + 0.3 * Math.sin(now / 300 + i * 2);
+    panel(ctx, r.x, r.y, r.w, r.h, 'rgba(38,28,64,0.97)');
+    ctx.strokeStyle = `rgba(206,147,216,${glow})`; ctx.lineWidth = 3;
+    roundRect(ctx, r.x, r.y, r.w, r.h, 12); ctx.stroke();
+    text(ctx, relic.icon, r.x + r.w / 2, r.y + 62, 58, '#fff', 'center', 900);
+    text(ctx, relic.name, r.x + r.w / 2, r.y + 122, 25, '#ffffff', 'center', 900);
+    // Wrap the description to the card width.
+    const words = relic.desc.split(' ');
+    const lines = [''];
+    for (const word of words) {
+      if ((lines[lines.length - 1] + ' ' + word).trim().length > 30) lines.push(word);
+      else lines[lines.length - 1] = (lines[lines.length - 1] + ' ' + word).trim();
+    }
+    lines.forEach((line, j) =>
+      text(ctx, line, r.x + r.w / 2, r.y + 158 + j * 24, 17, '#d7e6f5', 'center', 700));
+    button(ctx, { x: r.x + 70, y: r.y + r.h - 58, w: 160, h: 42 }, `CHOOSE  [${i + 1}]`, { hot: true, size: 17 });
+  });
+  if (next) {
+    text(ctx, `🗺 Next: Map ${state.mapIndex + 2}/3 — ${next.name} · 🎯 ${next.objectiveText}`,
+      640, 616, 19, '#ffd54f', 'center', 800);
+  }
+  text(ctx, 'Relics stack for the rest of the campaign. Choose for the map ahead!',
+    640, 652, 16, '#8fb3d9', 'center', 700);
 }
 
 function drawEndScreen(ctx, state) {
   const won = state.phase === 'won';
   ctx.fillStyle = 'rgba(6,10,18,0.62)'; ctx.fillRect(0, 0, 1280, 800);
-  panel(ctx, 330, 118, 620, 540, won ? 'rgba(24,44,32,0.97)' : 'rgba(48,24,24,0.97)');
-  text(ctx, won ? '🏆 VICTORY!' : '💀 DEFEAT', 640, 186, 56, won ? '#ffd54f' : '#ff8a80', 'center', 900);
-  text(ctx, won ? 'The Ember Shrine burns bright again.' : 'The raiders keep the shrine… this time.',
-    640, 238, 20, '#e8f1fa', 'center', 700);
+  panel(ctx, 300, 96, 680, 580, won ? 'rgba(24,44,32,0.97)' : 'rgba(48,24,24,0.97)');
+  text(ctx, won ? '🏆 CAMPAIGN VICTORY!' : '💀 CAMPAIGN DEFEAT', 640, 158, 48, won ? '#ffd54f' : '#ff8a80', 'center', 900);
+  text(ctx, won
+    ? 'Shrine seized, gate held, Warlord Gorath defeated!'
+    : `The campaign ends on map ${state.mapIndex + 1}/3 — ${currentMap().name}… this time.`,
+    640, 206, 20, '#e8f1fa', 'center', 700);
   const standing = alive(state.units, 'player').length;
+  const owned = state.relics.map((id) => RELIC_POOL.find((r) => r.id === id)).filter(Boolean);
   const rows = [
-    ['Rounds taken (weather survived)', String(state.round)],
-    ['Heroes standing', `${standing} / ${HERO_COUNT}`],
-    ['Raiders defeated (2 waves)', `${state.kills} / ${RAIDER_TOTAL}`],
+    ['Maps cleared', won ? '3 / 3 ✅✅✅' : `${state.mapIndex} / 3`],
+    ['Raiders defeated (campaign)', `${state.stats.totalKills} / ${CAMPAIGN_RAIDERS}`],
+    ['Heroes standing · level', `${standing} / ${HERO_COUNT} · Lv${state.heroes[0].level}`],
+    ['🎁 Relics drafted', owned.length ? owned.map((r) => `${r.icon} ${r.name}`).join(' · ') : 'none'],
     ['🔗 Link attacks landed', String(state.stats.links)],
     ['🔥☠❄ Statuses inflicted', String(state.stats.statuses)],
-    ['Rating', won ? (standing === HERO_COUNT && state.round <= 6 ? '★★★ Ember Legend'
-      : standing >= 4 ? '★★ Shrine Warden' : '★ Pyrrhic Win') : '—'],
+    ['Total rounds (all maps)', String(state.totalRounds || state.round)],
+    ['Rating', won ? (standing === HERO_COUNT ? '★★★ Ember Legend'
+      : standing >= 4 ? '★★ Campaign Warden' : '★ Pyrrhic Win') : '—'],
   ];
   rows.forEach(([k, v], i) => {
-    text(ctx, k, 420, 292 + i * 44, 19, '#8fb3d9');
-    text(ctx, v, 860, 292 + i * 44, 21, '#ffffff', 'right', 900);
+    text(ctx, k, 380, 258 + i * 42, 18.5, '#8fb3d9');
+    text(ctx, v, 900, 258 + i * 42, 19.5, '#ffffff', 'right', 900);
   });
   button(ctx, UI.againBtn, '▶  PLAY AGAIN', { hot: true, size: 23 });
 }

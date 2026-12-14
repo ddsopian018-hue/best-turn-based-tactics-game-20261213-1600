@@ -25,6 +25,7 @@ export function bindInput(canvas, handlers) {
       enter: 'confirm', ' ': 'confirm', escape: 'cancel', x: 'cancel',
       e: 'endTurn', tab: 'cycle', n: 'cycle', q: 'ability', f: 'ability',
       r: 'restart', m: 'mute', t: 'threat',
+      1: 'relic1', 2: 'relic2', 3: 'relic3',
     };
     if (map[k]) { e.preventDefault(); handlers.key(map[k]); }
   });

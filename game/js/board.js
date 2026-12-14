@@ -1,5 +1,6 @@
-// board.js — the Ember Shrine map v2: eleven terrain kinds, movement
-// costs, reachability, enemy threat range. One job: everything tiles.
+// board.js — the 3-map Emberfall campaign v3: Bridge of Embers,
+// Ashen Gate, Warlord's Arena. Thirteen terrain kinds, movement costs,
+// reachability, enemy threat range. One job: everything tiles.
 
 export const COLS = 10;
 export const ROWS = 8;
@@ -12,17 +13,57 @@ export const BOARD_H = ROWS * TILE;
 // Terrain legend: . plain · F forest cover · ^ hill high ground
 // ~ river (blocked) · B bridge · w ford (slow crossing) · # rock
 // T fort (cover + high) · M marsh (slow, some cover) · L lava vent
-// (standing there burns) · S Ember Shrine (seize to win)
-const MAP = [
-  '..F..~.F.S',
-  '.F.^.~.^#.',
-  '..^..~T.F.',
-  '.F...B..^.',
-  '..F..~.L..',
-  '.^...~M.F.',
-  '..F..w.#..',
-  '.F...~..L.',
+// (standing there burns) · S Ember Shrine (seize) · R Rune Circle
+// (ability recharges an extra round) · G Ember Gate (defend it)
+export const MAPS = [
+  {
+    name: 'Bridge of Embers', objective: 'seize',
+    objectiveText: 'Defeat 9 raiders (2 waves) — or seize the Ember Shrine',
+    grid: [
+      '..F..~.F.S',
+      '.F.^.~.^#.',
+      '..^..~T.F.',
+      '.F.R.B..^.',
+      '..F..~.L..',
+      '.^...~M.F.',
+      '..F..w.#..',
+      '.F...~..L.',
+    ],
+  },
+  {
+    name: 'Ashen Gate', objective: 'defend', surviveRounds: 6, gateHp: 36,
+    objectiveText: 'Defend the Ember Gate: survive 6 rounds (11 raiders, 2 waves)',
+    grid: [
+      'F..^..L.F.',
+      '..F...#...',
+      '.^..M...F.',
+      'G..T.R.L..',
+      '..F..M.^..',
+      '.^...#..F.',
+      '..F..L....',
+      'F..^...F..',
+    ],
+  },
+  {
+    name: "Warlord's Arena", objective: 'boss',
+    objectiveText: 'Defeat WARLORD GORATH — 3 phases, he summons Cinder Imps',
+    grid: [
+      '..#....#..',
+      '.F..LL..F.',
+      '.^..LL..^.',
+      '..T....T..',
+      '.R..^^..R.',
+      '.F......F.',
+      '..^....^..',
+      '....FF....',
+    ],
+  },
 ];
+
+let mapIndex = 0;
+export function setMapIndex(i) { mapIndex = i; }
+export const currentMap = () => MAPS[mapIndex];
+export const currentMapIndex = () => mapIndex;
 
 export const TERRAIN = {
   '.': { name: 'Plain', cost: 1, cover: 0, high: false },
@@ -36,16 +77,26 @@ export const TERRAIN = {
   M: { name: 'Marsh', cost: 3, cover: 10, high: false },
   L: { name: 'Lava Vent', cost: 1, cover: 0, high: false, hazard: 4 },
   S: { name: 'Ember Shrine', cost: 1, cover: 10, high: true },
+  R: { name: 'Rune Circle', cost: 1, cover: 10, high: false, rune: true },
+  G: { name: 'Ember Gate', cost: Infinity, cover: 0, high: false, gate: true },
 };
 
 export const key = (x, y) => x + ',' + y;
 export const inBounds = (x, y) => x >= 0 && y >= 0 && x < COLS && y < ROWS;
-export const terrainAt = (x, y) => (inBounds(x, y) ? MAP[y][x] : '#');
+export const terrainAt = (x, y) => (inBounds(x, y) ? MAPS[mapIndex].grid[y][x] : '#');
 export const terrainInfo = (x, y) => TERRAIN[terrainAt(x, y)];
 export const manhattan = (ax, ay, bx, by) => Math.abs(ax - bx) + Math.abs(ay - by);
 export const tileCenter = (x, y) => ({ px: BOARD_X + x * TILE + TILE / 2, py: BOARD_Y + y * TILE + TILE / 2 });
 export const isShrine = (x, y) => terrainAt(x, y) === 'S';
 export const isBlocked = (x, y) => !Number.isFinite(terrainInfo(x, y).cost);
+
+export function gateTile() {
+  const grid = MAPS[mapIndex].grid;
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+    if (grid[y][x] === 'G') return { x, y };
+  }
+  return null;
+}
 
 export function unitAt(units, x, y) {
   return units.find((u) => u.hp > 0 && u.x === x && u.y === y) || null;

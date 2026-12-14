@@ -1,13 +1,14 @@
-// main.js — Emberfall Tactics v2 state and turn flow: living weather,
-// status ticks, link attacks, wave 2 reinforcements, boss phase 2,
-// and ?shot= staging states (real game states for screenshots/demos).
-// One job: orchestrate.
+// main.js — Emberfall Tactics v3: a 3-map campaign (seize the shrine →
+// defend the Ember Gate → defeat the 3-phase Warlord), relic draft and
+// hero level-ups between maps, living weather, status ticks, link
+// attacks, exploding imps, and ?shot= staging states (real game states
+// for screenshots/demos). One job: orchestrate.
 
-import { BOARD_X, BOARD_Y, COLS, ROWS, TILE, key, manhattan, reachableTiles, terrainAt, tileCenter, unitAt } from './board.js';
-import { alive, createForces, createReinforcements } from './units.js';
-import { STATUS_META, makeRng, resolveAttack, resolveFireball, resolveHeal, resolveIceShard, tickStatuses, weatherForRound } from './combat.js';
+import { BOARD_X, BOARD_Y, COLS, MAPS, ROWS, TILE, currentMap, gateTile, key, manhattan, reachableTiles, setMapIndex, terrainAt, tileCenter, unitAt } from './board.js';
+import { HERO_DEPLOY, alive, createHeroes, createMapEnemies, createSummons, createWave } from './units.js';
+import { RELIC_POOL, STATUS_META, explodeImp, hasRelic, makeRng, resolveAttack, resolveFireball, resolveHeal, resolveIceShard, setActiveRelics, tickStatuses, weatherForRound } from './combat.js';
 import { chooseEnemyAction } from './enemy-ai.js';
-import { UI, draw, inRect } from './render.js';
+import { RELIC_CARDS, UI, draw, inRect } from './render.js';
 import { bindInput, fitCanvas, stageTransform } from './input.js';
 import { isMuted, sfx, toggleMute } from './audio.js';
 
@@ -20,16 +21,44 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let state;
 function freshState() {
-  const units = createForces();
-  for (const u of units) { const c = tileCenter(u.x, u.y); u.px = c.px; u.py = c.py; }
-  return {
-    units, phase: 'player', round: 1, selectedId: null, activeEnemyId: null,
+  setMapIndex(0);
+  setActiveRelics([]);
+  const heroes = createHeroes();
+  const s = {
+    heroes, units: [], phase: 'player', round: 1, selectedId: null, activeEnemyId: null,
     hover: null, cursor: { x: 4, y: 3 }, mode: 'move', abilitySpec: null,
     reach: new Map(), forecastTargetId: null, log: [], floaters: [],
     particles: [], shots: [], banner: null, hint: '', kills: 0, busy: false,
     token: 0, showThreat: true, telegraph: null, waveSpawned: false,
-    stats: { links: 0, statuses: 0 },
+    mapIndex: 0, relics: [], draft: null, gateHp: 0, gateMaxHp: 0,
+    phoenixUsed: false, totalRounds: 0,
+    stats: { links: 0, statuses: 0, totalKills: 0 },
   };
+  return s;
+}
+
+// Deploy the (persistent, levelling) heroes and this map's raiders.
+function loadMap(mapIndex) {
+  state.mapIndex = mapIndex;
+  setMapIndex(mapIndex);
+  const map = MAPS[mapIndex];
+  state.round = 1; state.phase = 'player'; state.waveSpawned = false;
+  state.kills = 0; state.phoenixUsed = false; state.telegraph = null;
+  state.activeEnemyId = null; state.forecastTargetId = null; state.mode = 'move';
+  state.gateMaxHp = map.gateHp || 0;
+  state.gateHp = state.gateMaxHp;
+  state.heroes.forEach((h, i) => {
+    const [x, y] = HERO_DEPLOY[mapIndex][i];
+    h.x = x; h.y = y;
+    h.status = { burn: 0, poison: 0, freeze: 0 };
+    h.acted = false; h.moved = false; h.stance = false; h.ability.cd = 0;
+    h.deadAt = 0; h.flash = 0; h.lungeX = 0; h.lungeY = 0;
+    const c = tileCenter(x, y); h.px = c.px; h.py = c.py;
+  });
+  const enemies = createMapEnemies(mapIndex);
+  for (const u of enemies) { const c = tileCenter(u.x, u.y); u.px = c.px; u.py = c.py; }
+  state.units = [...state.heroes, ...enemies];
+  state.cursor = { x: state.heroes[0].x, y: state.heroes[0].y };
 }
 const sel = () => state.units.find((u) => u.id === state.selectedId) || null;
 const weather = () => weatherForRound(state.round);
@@ -57,18 +86,45 @@ function select(unit) {
   if (unit) { state.cursor = { x: unit.x, y: unit.y }; sfx('select'); }
 }
 
-function checkEnrage() {
+function checkBossPhases() {
   const boss = state.units.find((u) => u.boss);
-  if (!boss || boss.hp <= 0 || boss.enraged || boss.hp > boss.maxHp / 2) return;
-  boss.enraged = true;
-  boss.power += 4; boss.move += 1; boss.armor = Math.max(0, boss.armor - 1);
-  log('⚠ WARLORD GORATH ENRAGES — PHASE 2! His slam splashes, his guard drops.');
-  floater(boss, '⚠ PHASE 2!', '#ff5252', 30);
-  burst(boss.px, boss.py, '#ff5252', 30);
-  if (state.phase !== 'won' && state.phase !== 'lost') {
-    banner('⚠ GORATH — PHASE 2', 'Enraged: +4 power, +1 move, slam splashes adjacent heroes', '#ff8a80', 1600);
+  if (!boss || boss.hp <= 0) return;
+  if (!boss.enraged && boss.hp <= boss.maxHp / 2) {
+    boss.enraged = true;
+    boss.power += 4; boss.move += 1; boss.armor = Math.max(0, boss.armor - 1);
+    log('⚠ WARLORD GORATH ENRAGES — PHASE 2! His slam splashes, his guard drops.');
+    floater(boss, '⚠ PHASE 2!', '#ff5252', 30);
+    burst(boss.px, boss.py, '#ff5252', 30);
+    if (state.phase !== 'won' && state.phase !== 'lost') {
+      banner('⚠ GORATH — PHASE 2', 'Enraged: +4 power, +1 move, slam splashes heroes beside his target', '#ff8a80', 1600);
+    }
+    sfx('phase');
   }
-  sfx('phase');
+  if (boss.enraged && !boss.phase3 && boss.hp <= boss.maxHp / 4) {
+    boss.phase3 = true;
+    boss.power += 2;
+    log('⚠⚠ PHASE 3 — EMBER NOVA! Gorath summons 2 Cinder Imps; heroes beside him burn for 5.');
+    floater(boss, '⚠ PHASE 3 — NOVA!', '#ff1744', 30);
+    burst(boss.px, boss.py, '#ff6d00', 44);
+    for (const imp of createSummons(boss)) {
+      // Nudge to a free neighbouring tile if his flank is occupied/blocked.
+      const spots = [[imp.x, imp.y], [boss.x, boss.y + 1], [boss.x - 1, boss.y + 1],
+        [boss.x + 1, boss.y + 1], [boss.x, boss.y - 1], [boss.x - 2, boss.y], [boss.x + 2, boss.y]];
+      const free = spots.find(([x, y]) => x >= 0 && x < COLS && y >= 0 && y < ROWS
+        && terrainAt(x, y) !== '#' && terrainAt(x, y) !== '~' && terrainAt(x, y) !== 'G'
+        && !unitAt(state.units, x, y));
+      if (!free) continue;
+      [imp.x, imp.y] = free;
+      const c = tileCenter(imp.x, imp.y); imp.px = c.px; imp.py = c.py;
+      state.units.push(imp);
+      floater(imp, 'SUMMONED!', '#ff8a65', 22);
+      burst(imp.px, imp.py, '#ff6d00', 18);
+    }
+    if (state.phase !== 'won' && state.phase !== 'lost') {
+      banner('⚠⚠ GORATH — PHASE 3', 'Ember Nova: heroes beside Gorath take 5 · 2 Cinder Imps summoned!', '#ff5252', 1700);
+    }
+    sfx('phase');
+  }
 }
 
 function applyEvents(events) {
@@ -98,30 +154,101 @@ function applyEvents(events) {
     } else if (e.type === 'heal') {
       floater(e.unit, `+${e.amount} HP`, '#69f0ae', 27);
       burst(e.unit.px, e.unit.py, '#69f0ae', 14); sfx('heal');
+    } else if (e.type === 'explode') {
+      floater(e.unit, '💥 BURST!', '#ff6d00', 28);
+      burst(e.unit.px, e.unit.py, '#ff6d00', 36); sfx('fire');
     } else if (e.type === 'death') {
       e.unit.deadAt = performance.now();
       floater(e.unit, 'KO!', '#ffd54f', 34);
       burst(e.unit.px, e.unit.py, e.unit.color, 24); sfx('death');
-      if (e.unit.side === 'enemy') state.kills++;
+      if (e.unit.side === 'enemy') { state.kills++; state.stats.totalKills++; }
+      // Phoenix Feather relic: first fallen hero each map rises again.
+      if (e.unit.side === 'player' && hasRelic('phoenix-feather') && !state.phoenixUsed) {
+        state.phoenixUsed = true;
+        e.unit.hp = Math.ceil(e.unit.maxHp / 2);
+        e.unit.deadAt = 0;
+        log(`🪶 PHOENIX FEATHER! ${e.unit.name} rises at ${e.unit.hp} HP!`);
+        floater(e.unit, '🪶 PHOENIX!', '#ffd54f', 28);
+        burst(e.unit.px, e.unit.py, '#ffd54f', 30); sfx('heal');
+      }
+      // Cinder Imps burst on death — chains into other imps.
+      if (e.unit.cls === 'Cinder Imp' && !e.unit.exploded) {
+        e.unit.exploded = true;
+        applyEvents(explodeImp(state.units, e.unit));
+      }
     }
   }
-  checkEnrage();
+  checkBossPhases();
 }
 
+// Per-map objectives: map 1 seize/rout · map 2 defend the gate 6 rounds
+// (or rout) · map 3 defeat Gorath. Clearing maps 1-2 opens the relic draft.
 function checkEnd() {
-  if (state.phase === 'won' || state.phase === 'lost') return true;
+  if (['won', 'lost', 'relic'].includes(state.phase)) return true;
   const heroes = alive(state.units, 'player'), raiders = alive(state.units, 'enemy');
-  const seized = heroes.some((u) => terrainAt(u.x, u.y) === 'S');
-  if (!raiders.length || seized) {
+  const map = currentMap();
+  if (!heroes.length || (map.objective === 'defend' && state.gateHp <= 0)) {
+    state.phase = 'lost'; state.selectedId = null; state.activeEnemyId = null;
+    log(state.gateHp <= 0 && heroes.length ? 'The Ember Gate has fallen!' : 'The heroes have fallen.');
+    sfx('defeat'); return true;
+  }
+  const boss = state.units.find((u) => u.boss);
+  const cleared = map.objective === 'seize'
+    ? (!raiders.length || heroes.some((u) => terrainAt(u.x, u.y) === 'S'))
+    : map.objective === 'defend'
+      ? (!raiders.length || state.round > map.surviveRounds)
+      : (boss && boss.hp <= 0);
+  if (!cleared) return false;
+  state.totalRounds += state.round;
+  if (state.mapIndex >= 2) {
     state.phase = 'won'; state.selectedId = null; state.activeEnemyId = null;
-    log(seized && raiders.length ? 'The shrine is seized — victory!' : 'All raiders defeated — victory!');
+    log('WARLORD GORATH falls! The campaign is won!');
     sfx('victory'); return true;
   }
-  if (!heroes.length) {
-    state.phase = 'lost'; state.selectedId = null; state.activeEnemyId = null;
-    log('The heroes have fallen.'); sfx('defeat'); return true;
+  openRelicDraft();
+  return true;
+}
+
+// Between maps: heroes level up and rest, then draft 1 relic of 3.
+function openRelicDraft() {
+  state.phase = 'relic'; state.selectedId = null; state.activeEnemyId = null;
+  const pool = RELIC_POOL.filter((r) => !state.relics.includes(r.id));
+  const draft = [];
+  while (draft.length < 3 && pool.length) {
+    draft.push(pool.splice(Math.floor(rng() * pool.length), 1)[0]);
   }
-  return false;
+  state.draft = draft;
+  log(`🏆 ${currentMap().name} cleared! Heroes level up — choose a relic.`);
+  sfx('victory');
+}
+
+function chooseRelic(i) {
+  if (state.phase !== 'relic' || !state.draft || !state.draft[i]) return;
+  const relic = state.draft[i];
+  state.relics.push(relic.id);
+  setActiveRelics(state.relics);
+  state.draft = null;
+  // Level up + rest: +3 max HP, +1 power, full heal; the fallen are
+  // carried onward and wake at half HP.
+  for (const h of state.heroes) {
+    const fallen = h.hp <= 0;
+    h.level++; h.maxHp += 3; h.power += 1;
+    if (relic.id === 'ember-heart') h.maxHp += 4;
+    if (relic.id === 'storm-boots') h.move += 1;
+    if (relic.id === 'shrine-aegis') h.armor += 2;
+    if (relic.id === 'swift-sigil') h.ability.maxCd = Math.max(1, h.ability.maxCd - 1);
+    h.hp = fallen ? Math.ceil(h.maxHp / 2) : h.maxHp;
+  }
+  log(`${relic.icon} Relic claimed: ${relic.name}. Heroes reach level ${state.heroes[0].level}!`);
+  loadMap(state.mapIndex + 1);
+  const map = currentMap();
+  banner(`🗺 MAP ${state.mapIndex + 1}/3 — ${map.name.toUpperCase()}`,
+    `${map.objectiveText} · relic: ${relic.icon} ${relic.name}`, '#ffd54f', 1900);
+  log(`— Map ${state.mapIndex + 1}/3: ${map.name}. ${map.objectiveText}.`);
+  log('☀️ Clear Dawn. Weather turns each round: Rain → Ember Storm → Fog.');
+  select(state.heroes.find((h) => h.hp > 0) || null);
+  hint(`${map.name}: blue = move · red ring = attack · magenta = threat (T) · ally beside a foe = LINK.`);
+  sfx('phase');
 }
 
 async function animatePath(unit, path, token) {
@@ -178,7 +305,7 @@ async function heroMove(unit, tile) {
   const t = terrainAt(unit.x, unit.y);
   log(`${unit.name} moves to ${t === 'F' ? 'the forest' : t === '^' || t === 'T' ? 'high ground'
     : t === 'L' ? 'a lava vent — it will burn!' : t === 'M' ? 'the marsh' : 'a new position'}.`);
-  hint(`${unit.name}: click an enemy in the red ring, use ★ ability (Q), or Wait. Stand beside a foe to LINK.`);
+  hint(`${unit.name}: click an enemy in the red ring, use ★ ability (Q), or Wait. Ally beside a foe = LINK. Imps explode!`);
   if (checkEnd()) return;
 }
 
@@ -253,7 +380,8 @@ async function abilityTarget(unit, tile) {
 
 function spawnWave() {
   state.waveSpawned = true;
-  for (const u of createReinforcements()) {
+  const wave = createWave(state.mapIndex);
+  for (const u of wave) {
     let y = u.y;
     while (unitAt(state.units, u.x, y) && y < ROWS - 1) y++;
     while (unitAt(state.units, u.x, y) && y > 0) y--;
@@ -263,7 +391,7 @@ function spawnWave() {
     floater(u, 'WAVE 2!', '#ff8a80', 24);
     burst(u.px, u.py, '#ff8a80', 16);
   }
-  log('⚠ Wave 2: Pik and the Ash Hound arrive at the east edge!');
+  if (wave.length) log(`⚠ Wave 2: ${wave.map((u) => u.name).join(', ')} arrive at the east edge!`);
 }
 
 async function endTurn() {
@@ -288,15 +416,28 @@ async function endTurn() {
       floater(enemy, '❄ FROZEN — skips!', '#81d4fa', 23);
       sfx('deny'); await sleep(520); continue;
     }
-    const plan = chooseEnemyAction(state.units, enemy, weather());
-    if (plan.guarding) log(`${enemy.name} guards the shrine.`);
+    const plan = chooseEnemyAction(state.units, enemy, weather(), state.gateHp);
+    if (plan.guarding) log(`${enemy.name} guards the arena.`);
     if (plan.path.length) await animatePath(enemy, plan.path, token);
-    if (plan.target && plan.target.hp > 0) {
+    if (plan.gate && state.gateHp > 0) {
+      const gate = gateTile();
+      enemy.lungeX = Math.sign(gate.x - enemy.x) * 16;
+      enemy.lungeY = Math.sign(gate.y - enemy.y) * 16;
+      await sleep(200);
+      enemy.lungeX = 0; enemy.lungeY = 0;
+      const dmg = Math.max(1, enemy.power - 2); // gate armor 2
+      state.gateHp = Math.max(0, state.gateHp - dmg);
+      log(`${enemy.name} batters the Ember Gate for ${dmg}! Gate ${state.gateHp}/${state.gateMaxHp} HP.`);
+      const gc = tileCenter(gate.x, gate.y);
+      state.floaters.push({ x: gc.px, y: gc.py - 52, text: `🚪 -${dmg}`, color: '#ff8a80', size: 27, t0: performance.now() });
+      burst(gc.px, gc.py, '#ffb74d', 16); sfx('hit');
+      await sleep(480);
+    } else if (plan.target && plan.target.hp > 0) {
       if (enemy.enraged && manhattan(enemy.x, enemy.y, plan.target.x, plan.target.y) === 1) {
-        const t = plan.target;
-        state.telegraph = { label: '💥 SHRINE SLAM',
-          tiles: [{ x: t.x, y: t.y }, { x: t.x + 1, y: t.y }, { x: t.x - 1, y: t.y },
-            { x: t.x, y: t.y + 1 }, { x: t.x, y: t.y - 1 }] };
+        const c = enemy.phase3 ? enemy : plan.target;
+        state.telegraph = { label: enemy.phase3 ? '💥 EMBER NOVA' : '💥 SHRINE SLAM',
+          tiles: [{ x: c.x, y: c.y }, { x: c.x + 1, y: c.y }, { x: c.x - 1, y: c.y },
+            { x: c.x, y: c.y + 1 }, { x: c.x, y: c.y - 1 }] };
         await sleep(650);
         state.telegraph = null;
       }
@@ -310,8 +451,15 @@ async function endTurn() {
   state.phase = 'player';
   for (const u of state.units) {
     u.acted = false; u.moved = false; u.stance = false;
-    if (u.ability.cd > 0) u.ability.cd--;
+    if (u.ability.cd > 0) {
+      u.ability.cd--;
+      if (terrainAt(u.x, u.y) === 'R' && u.ability.cd > 0) { // Rune Circle
+        u.ability.cd--;
+        log(`✨ ${u.name} stands in a Rune Circle — ${u.ability.name} recharges faster!`);
+      }
+    }
   }
+  if (checkEnd()) return; // survived the gate defence?
   if (state.round === 3 && !state.waveSpawned) spawnWave();
   applyEvents(tickStatuses(state.units, 'player', weather()));
   for (const hero of alive(state.units, 'player')) {
@@ -356,6 +504,11 @@ async function onClick(p) {
     if (inRect(p, UI.againBtn)) restart();
     return;
   }
+  if (state.phase === 'relic') {
+    const i = RELIC_CARDS.findIndex((r) => inRect(p, r));
+    if (i >= 0) chooseRelic(i);
+    return;
+  }
   if (inRect(p, UI.muteBtn)) { hint(toggleMute() ? 'Sound off.' : 'Sound on.'); return; }
   if (inRect(p, UI.restartBtn)) { restart(); return; }
   if (state.phase !== 'player' || state.busy) return;
@@ -387,6 +540,7 @@ async function onClick(p) {
 
 function onKey(action) {
   if (action === 'restart') { restart(); return; }
+  if (action.startsWith('relic')) { chooseRelic(Number(action.slice(5)) - 1); return; }
   if (action === 'mute') { hint(toggleMute() ? 'Sound off.' : 'Sound on.'); return; }
   if (action === 'threat') {
     state.showThreat = !state.showThreat;
@@ -421,19 +575,22 @@ function onKey(action) {
 function restart() {
   const token = (state ? state.token : 0) + 1;
   state = freshState(); state.token = token;
+  loadMap(0);
   setupOpening();
 }
 
-// The opening position: mid-battle at the bridge, ready to play at once.
+// The opening position: map 1 of 3, mid-battle at the bridge, with the
+// campaign hook (3 maps, relic draft, levelling) in the first log lines.
 function setupOpening() {
-  log('☀️ Clear Dawn. Raiders hold the Ember Shrine across the river.');
-  log('Weather turns each round: Rain → Ember Storm → Fog. Wave 2 lands round 3!');
-  log('Ser Brann faces Skrit on the bridge — strike first!');
-  const knight = state.units[0], goblin = state.units[5];
+  log('🗺 CAMPAIGN 1/3 — Bridge of Embers. Then: Ashen Gate, Warlord\'s Arena.');
+  log('Clear a map: heroes LEVEL UP and draft 1 relic of 3. 27 raiders total!');
+  log('☀️ Clear Dawn. Weather turns: Rain → Ember Storm → Fog. Wave 2 round 3!');
+  const knight = state.heroes[0];
+  const goblin = state.units.find((u) => u.name === 'Skrit');
   select(knight);
   state.hover = { x: goblin.x, y: goblin.y };
   state.forecastTargetId = goblin.id;
-  hint('Ser Brann: blue = move, red ring = attack, magenta = threat. Click Skrit to strike!');
+  hint('Map 1/3: Ser Brann faces Skrit on the bridge — click Skrit to strike! Seize the shrine or rout 9 raiders.');
 }
 
 // ?shot= staging: deterministic real states for screenshots / demos.
@@ -442,60 +599,142 @@ function place(u, x, y, hp, status = {}) {
   Object.assign(u.status, status);
   const c = tileCenter(x, y); u.px = c.px; u.py = c.py;
 }
-function addWave(pikPos, houndPos) {
+function addWave() {
   state.waveSpawned = true;
-  const [pik, hound] = createReinforcements();
-  place(pik, pikPos[0], pikPos[1]); place(hound, houndPos[0], houndPos[1]);
-  state.units.push(pik, hound);
-  return [pik, hound];
+  const wave = createWave(state.mapIndex);
+  for (const u of wave) {
+    const c = tileCenter(u.x, u.y); u.px = c.px; u.py = c.py;
+    state.units.push(u);
+  }
+  return wave;
+}
+const byName = (n) => state.units.find((u) => u.name === n);
+const byCls = (c) => state.units.find((u) => u.cls === c);
+
+// Simulate campaign progression for a staged shot: level-ups and relic
+// stat effects applied exactly as chooseRelic applies them.
+function stageCampaign(mapIndex, relicIds, level) {
+  state.relics = relicIds.slice();
+  setActiveRelics(state.relics);
+  for (const h of state.heroes) {
+    h.level = level;
+    h.maxHp += 3 * (level - 1); h.power += level - 1;
+    if (relicIds.includes('ember-heart')) h.maxHp += 4;
+    if (relicIds.includes('storm-boots')) h.move += 1;
+    if (relicIds.includes('shrine-aegis')) h.armor += 2;
+    if (relicIds.includes('swift-sigil')) h.ability.maxCd = Math.max(1, h.ability.maxCd - 1);
+    h.hp = h.maxHp;
+  }
+  loadMap(mapIndex);
 }
 
 function stageShot(name) {
-  const [knight, archer, mage, cleric, frost, goblin, golem, orc, darkArcher, shaman, nix, boss] = state.units;
-  if (name === 'play' || name === 'start') { setupOpening(); return; }
+  const [knight, archer, mage, cleric, frost] = state.heroes;
+  if (name === 'play' || name === 'start') { loadMap(0); setupOpening(); return; }
   if (name === 'cover') {
-    // Round 3, Ember Storm: wave 2 just landed, statuses burning,
-    // a LINK strike teed up on the frozen, poisoned goblin.
-    state.round = 3; state.stats = { links: 2, statuses: 3 };
-    place(knight, 6, 3, 26, { poison: 1 });
-    place(frost, 4, 3, 21);
-    place(archer, 2, 2, 22);
-    place(mage, 3, 5, 17);
-    place(cleric, 4, 4, 24);
-    place(goblin, 5, 3, 9, { freeze: 1, poison: 2 });
-    place(golem, 7, 2, 34, { burn: 1 });
-    place(darkArcher, 6, 2, 20);
-    place(orc, 8, 4, 20, { burn: 2 });
-    place(shaman, 8, 5, 22);
-    place(nix, 6, 6, 12);
-    place(boss, 8, 0, 44);
-    addWave([9, 3], [9, 6]);
-    log('⚠ Wave 2: Pik and the Ash Hound arrive at the east edge!');
-    log('Siv froze Skrit solid — he skips the enemy phase.');
-    log('Ugor burns (🔥 4/turn in the storm) · Ser Brann is poisoned.');
+    // Map 2/3 Ashen Gate, round 3 Ember Storm: Lv2 heroes with the Link
+    // Sigil defend the battered gate; a +5 LINK strike is teed up on the
+    // gatebreaker orc, shielded by the Grave Warden's aura, an imp about
+    // to burst beside the knight, wave 2 just landed.
+    stageCampaign(1, ['link-sigil'], 2);
+    state.round = 3; state.kills = 2; state.gateHp = 29;
+    state.stats = { links: 3, statuses: 4, totalKills: 11 };
+    const orc = byCls('Orc Brute'), warden = byCls('Grave Warden'), imp = byCls('Cinder Imp');
+    place(knight, 5, 3, 31, { poison: 1 });       // on the Rune Circle
+    place(frost, 6, 4, 24);
+    place(archer, 2, 2, 25);
+    place(mage, 3, 4, 20);
+    place(cleric, 2, 4, 27);
+    place(orc, 6, 3, 21, { burn: 2 });
+    place(warden, 6, 2, 26);
+    place(imp, 5, 2, 8);
+    place(byCls('Golem'), 7, 4, 34, { burn: 1 });
+    place(byCls('Dark Archer'), 8, 2, 20);
+    place(byCls('Shaman'), 8, 5, 22);
+    place(byCls('Skirmisher'), 6, 6, 12, { freeze: 1 });
+    place(byName('Skrit'), 7, 6, 16);
+    addWave();
+    log('🗺 CAMPAIGN 2/3 — Ashen Gate: survive 6 rounds, gate 29/36 HP!');
+    log('⚠ Wave 2: Ash Hound, Cinder Imp and Pik arrive at the east edge!');
+    log('🔗 Link Sigil relic · heroes Lv2 · Ugor burns, Nix is frozen.');
     select(knight);
-    state.hover = { x: goblin.x, y: goblin.y };
-    state.cursor = { x: goblin.x, y: goblin.y };
-    state.forecastTargetId = goblin.id;
-    hint('LINK ready: Siv stands beside Skrit — Brann strikes for +3 and Siv chips 2 more!');
+    state.hover = { x: orc.x, y: orc.y };
+    state.cursor = { x: orc.x, y: orc.y };
+    state.forecastTargetId = orc.id;
+    hint('LINK +5 ready (Siv beside Ugor) — but Warden Aura -2, and the imp beside Brann will EXPLODE!');
+    return;
+  }
+  if (name === 'relic') {
+    // Map 1 cleared: level-up + relic draft of 3, next map previewed.
+    stageCampaign(0, [], 1);
+    state.round = 5; state.kills = 9; state.waveSpawned = true;
+    state.stats = { links: 4, statuses: 6, totalKills: 9 };
+    for (const e of alive(state.units, 'enemy')) { e.hp = 0; e.deadAt = performance.now() - 5000; }
+    addWave();
+    for (const e of alive(state.units, 'enemy')) { e.hp = 0; e.deadAt = performance.now() - 5000; }
+    place(knight, 9, 0, 21);
+    place(archer, 7, 0, 18);
+    place(frost, 7, 1, 16);
+    place(cleric, 8, 2, 24);
+    place(mage, 7, 3, 14);
+    log('The Ember Shrine is seized — Bridge of Embers cleared!');
+    openRelicDraft();
+    state.draft = ['link-sigil', 'phoenix-feather', 'ember-heart']
+      .map((id) => RELIC_POOL.find((r) => r.id === id));
+    hint('Map cleared! Heroes level up — draft 1 relic of 3 (click or keys 1-3).');
+    return;
+  }
+  if (name === 'boss') {
+    // Map 3/3 Warlord's Arena: Gorath at phase 3, imps summoned, the
+    // Ember Nova telegraphed around him in the fog.
+    stageCampaign(2, ['link-sigil', 'phoenix-feather'], 3);
+    state.round = 4; state.phase = 'enemy'; state.kills = 3;
+    state.stats = { links: 8, statuses: 12, totalKills: 23 };
+    const boss = byCls('Boss');
+    place(boss, 5, 0, 12);
+    boss.enraged = true; boss.phase3 = true; boss.power += 6; boss.move += 1; boss.armor -= 1;
+    place(knight, 3, 1, 24, { poison: 2 });
+    place(cleric, 7, 1, 26);
+    place(archer, 2, 1, 28);
+    place(mage, 6, 2, 18, { burn: 1 });
+    place(frost, 4, 4, 27);
+    place(byCls('Golem'), 3, 3, 22);
+    place(byCls('Grave Warden'), 6, 3, 19);
+    place(byCls('Shaman'), 7, 2, 22);
+    place(byCls('Dark Archer'), 1, 2, 14);
+    place(byCls('Orc Brute'), 7, 4, 20, { burn: 2 });
+    const imp = byCls('Cinder Imp');
+    place(imp, 3, 2, 0); imp.deadAt = performance.now() - 5000;
+    for (const s of createSummons(boss)) {
+      const c = tileCenter(s.x, s.y); s.px = c.px; s.py = c.py;
+      state.units.push(s);
+    }
+    state.selectedId = null;
+    state.activeEnemyId = boss.id;
+    state.hover = { x: boss.x, y: boss.y }; state.cursor = { x: knight.x, y: knight.y };
+    state.telegraph = { label: '💥 EMBER NOVA',
+      tiles: [{ x: 5, y: 0 }, { x: 6, y: 0 }, { x: 4, y: 0 }, { x: 5, y: 1 }] };
+    log('⚠⚠ PHASE 3 — EMBER NOVA! Gorath summons 2 Cinder Imps!');
+    log('🗺 CAMPAIGN 3/3 — defeat Gorath: 12/52 HP. Heroes Lv3, 2 relics.');
+    hint('Enemy phase: the nova is telegraphed — heroes beside Gorath take 5!');
     return;
   }
   if (name === 'aoe' || name === 'abilities') {
-    // Ember Storm fireball: 3 raiders in the blast — and Brann.
-    state.round = 3; state.stats = { links: 1, statuses: 2 };
+    // Map 1, Ember Storm fireball: 3 raiders in the blast — and Brann.
+    stageCampaign(0, [], 1);
+    state.round = 3; state.stats = { links: 1, statuses: 2, totalKills: 0 };
     place(mage, 4, 4, 20);
     place(knight, 6, 4, 26, { poison: 1 });
     place(frost, 4, 3, 21);
     place(archer, 2, 2, 22);
     place(cleric, 4, 5, 24);
-    place(goblin, 5, 3, 11);
-    place(golem, 6, 3, 34);
-    place(darkArcher, 6, 2, 20);
-    place(orc, 8, 4, 20, { burn: 2 });
-    place(shaman, 8, 5, 22);
-    place(nix, 6, 6, 12, { freeze: 1 });
-    place(boss, 8, 0, 44);
-    addWave([9, 3], [9, 6]);
+    place(byName('Skrit'), 5, 3, 11);
+    place(byCls('Golem'), 6, 3, 34);
+    place(byCls('Dark Archer'), 6, 2, 20);
+    place(byCls('Orc Brute'), 8, 4, 20, { burn: 2 });
+    place(byCls('Shaman'), 8, 5, 22);
+    place(byCls('Skirmisher'), 6, 6, 12, { freeze: 1 });
+    addWave();
     log('Mira steps up: the storm-fed Fireball catches three raiders!');
     log('Nix is frozen at the ford · Ugor is already burning.');
     select(mage);
@@ -505,62 +744,59 @@ function stageShot(name) {
     return;
   }
   if (name === 'enemy') {
-    // Fog round, enemy phase: enraged Gorath telegraphs his slam.
-    state.round = 4; state.phase = 'enemy'; state.kills = 3;
-    state.stats = { links: 3, statuses: 5 };
-    place(boss, 7, 2, 17); boss.enraged = true; boss.power += 4; boss.move += 1; boss.armor -= 1;
-    place(knight, 7, 3, 18, { poison: 2 });
-    place(cleric, 8, 3, 20);
-    place(archer, 2, 2, 22);
-    place(mage, 3, 5, 15, { burn: 1 });
-    place(frost, 4, 3, 21);
-    place(golem, 6, 3, 22);
-    place(darkArcher, 6, 2, 20);
-    place(orc, 8, 4, 14);
-    place(shaman, 8, 5, 22);
-    for (const dead of [goblin, nix]) { dead.hp = 0; dead.deadAt = performance.now() - 5000; }
-    const [pik] = addWave([9, 3], [9, 6]);
-    pik.hp = 0; pik.deadAt = performance.now() - 5000;
+    // Map 2, rain round, enemy phase: the gatebreaker batters the gate.
+    stageCampaign(1, ['storm-boots'], 2);
+    state.round = 2; state.phase = 'enemy'; state.kills = 1; state.gateHp = 25;
+    state.stats = { links: 2, statuses: 3, totalKills: 10 };
+    const orc = byCls('Orc Brute');
+    place(orc, 1, 3, 28);
+    place(knight, 2, 3, 30, { poison: 2 });
+    place(cleric, 2, 4, 27);
+    place(archer, 1, 2, 25);
+    place(mage, 3, 5, 17, { burn: 1 });
+    place(frost, 1, 6, 24);
+    place(byCls('Golem'), 5, 4, 36);
+    place(byCls('Grave Warden'), 6, 4, 26);
+    place(byCls('Cinder Imp'), 4, 2, 12);
     state.selectedId = null;
-    state.activeEnemyId = boss.id;
-    state.hover = { x: boss.x, y: boss.y }; state.cursor = { x: knight.x, y: knight.y };
-    state.telegraph = { label: '💥 SHRINE SLAM',
-      tiles: [{ x: 7, y: 3 }, { x: 8, y: 3 }, { x: 6, y: 3 }, { x: 7, y: 4 }, { x: 7, y: 2 }] };
-    log('Gorath ENRAGED at half HP — PHASE 2!');
-    log('☠ Poison ticks on Ser Brann · Wren misses in the fog.');
-    log('— Enemy phase — the slam is telegraphed: move Lio!');
-    floater(knight, '-9', '#ff7043', 32, 60);
-    floater(cleric, '☠ -2', '#aeea00', 23, 60);
-    floater(archer, 'MISS — fog!', '#b0bec5', 22, 60);
-    hint('Enemy phase resolves unit by unit — telegraphs show where the slam lands.');
+    state.activeEnemyId = orc.id;
+    state.hover = { x: orc.x, y: orc.y }; state.cursor = { x: knight.x, y: knight.y };
+    log('Ugor the Gatebreaker batters the Ember Gate for 11! Gate 25/36 HP.');
+    log('🌧 Rain: ranged -15% · ☠ poison ticks on Ser Brann.');
+    const gc = tileCenter(0, 3);
+    state.floaters.push({ x: gc.px, y: gc.py - 52, text: '🚪 -11', color: '#ff8a80', size: 28, t0: performance.now() + 60 });
+    floater(knight, '☠ -2', '#aeea00', 23, 60);
+    hint('Enemy phase resolves unit by unit — gate-hunters march on the Ember Gate!');
     return;
   }
   if (name === 'victory' || name === 'end') {
-    state.round = 5; state.kills = 9; state.waveSpawned = true;
-    state.phase = 'won'; state.stats = { links: 4, statuses: 7 };
+    // Campaign won: Gorath dead in his arena, Lv3 heroes, 2 relics.
+    stageCampaign(2, ['link-sigil', 'phoenix-feather'], 3);
+    state.round = 5; state.kills = 7; state.totalRounds = 15;
+    state.phase = 'won';
+    state.stats = { links: 9, statuses: 14, totalKills: 27 };
     for (const e of alive(state.units, 'enemy')) { e.hp = 0; e.deadAt = performance.now() - 5000; }
-    addWave([9, 3], [9, 6]);
-    for (const e of alive(state.units, 'enemy')) { e.hp = 0; e.deadAt = performance.now() - 5000; }
-    place(knight, 9, 0, 21);
-    place(archer, 7, 0, 18);
-    place(frost, 7, 1, 16);
-    place(cleric, 8, 2, 24);
-    place(mage, 7, 3, 14);
+    place(knight, 5, 0, 27);
+    place(archer, 3, 1, 24);
+    place(frost, 4, 4, 25);
+    place(cleric, 6, 0, 30);
+    place(mage, 6, 2, 19);
     state.selectedId = null;
-    log('WARLORD GORATH falls! The shrine is seized — victory!');
-    hint('Victory in 5 rounds: 4 link attacks, 7 statuses, all heroes standing.');
-    for (const [x, y, c] of [[9, 0, '#ffd54f'], [7, 1, '#69f0ae'], [8, 2, '#81d4fa'], [7, 3, '#ce93d8']]) {
+    log('WARLORD GORATH falls! The 3-map campaign is won!');
+    hint('Campaign victory: 27 raiders, 9 link attacks, 2 relics, heroes Lv3.');
+    for (const [x, y, c] of [[5, 0, '#ffd54f'], [4, 4, '#69f0ae'], [6, 0, '#81d4fa'], [6, 2, '#ce93d8']]) {
       const ctr = tileCenter(x, y);
       burst(ctr.px, ctr.py - 20, c, 26, 300);
     }
     return;
   }
+  loadMap(0);
   setupOpening();
 }
 
 state = freshState();
 if (params.get('shot')) stageShot(params.get('shot'));
-else setupOpening();
+else { loadMap(0); setupOpening(); }
 
 let dpr = fitCanvas(canvas);
 window.addEventListener('resize', () => { dpr = fitCanvas(canvas); });

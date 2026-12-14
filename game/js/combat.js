@@ -1,6 +1,7 @@
 // combat.js — hit/damage maths with reasons the player can read:
-// terrain, weather, LINK attacks, status effects, boss slam.
-// One job: resolving fights. Every modifier names itself in the forecast.
+// terrain, weather, LINK attacks, status effects, relics, warden aura,
+// imp explosions, boss nova. One job: resolving fights. Every modifier
+// names itself in the forecast.
 
 import { manhattan, terrainInfo } from './board.js';
 
@@ -26,15 +27,34 @@ export const STATUS_META = {
   freeze: { icon: '❄', label: 'FROZEN', color: '#81d4fa', tick: 0, turns: 1 },
 };
 
+// Relics: drafted 1-of-3 between campaign maps; two per run. Stat relics
+// mutate heroes at draft time (main.js); these three bend combat maths.
+export const RELIC_POOL = [
+  { id: 'ember-heart', icon: '❤️', name: 'Ember Heart', desc: 'All heroes +4 max HP (healed now)' },
+  { id: 'storm-boots', icon: '🥾', name: 'Storm Boots', desc: 'All heroes +1 move' },
+  { id: 'link-sigil', icon: '🔗', name: 'Link Sigil', desc: 'LINK strikes +5 dmg, chip strike 3 (was +3 / 2)' },
+  { id: 'emberbrand', icon: '🔥', name: 'Emberbrand', desc: "Heroes' normal hits apply BURN" },
+  { id: 'shrine-aegis', icon: '🛡', name: 'Shrine Aegis', desc: 'All heroes +2 armor' },
+  { id: 'swift-sigil', icon: '⏩', name: 'Swift Sigil', desc: 'Hero abilities recharge 1 round faster' },
+  { id: 'phoenix-feather', icon: '🪶', name: 'Phoenix Feather', desc: 'First fallen hero each map revives at half HP' },
+];
+let activeRelicIds = [];
+export function setActiveRelics(ids) { activeRelicIds = ids.slice(); }
+export const hasRelic = (id) => activeRelicIds.includes(id);
+export const linkBonus = () => (hasRelic('link-sigil') ? 5 : 3);
+export const linkChip = () => (hasRelic('link-sigil') ? 3 : 2);
+
 // Which status a unit's normal hit applies (its signature).
 export function statusOnHit(attacker) {
   if (attacker.cls === 'Dark Archer') return 'poison';
   if (attacker.cls === 'Shaman') return 'burn';
+  if (attacker.side === 'player' && hasRelic('emberbrand')) return 'burn';
   return null;
 }
 
 // LINK: an ally of the attacker standing next to the defender joins in —
-// +3 damage on the strike and a 2-damage support chip after it.
+// +3 damage on the strike and a 2-damage support chip after it
+// (+5 / 3 with the Link Sigil relic).
 export function linkAlly(units, attacker, defender) {
   return units.find((u) => u.hp > 0 && u.side === attacker.side && u.id !== attacker.id
     && manhattan(u.x, u.y, defender.x, defender.y) === 1) || null;
@@ -43,6 +63,13 @@ export function linkAlly(units, attacker, defender) {
 function shieldedBy(units, defender) {
   return units.some((u) => u.hp > 0 && u.side === defender.side && u.stance
     && manhattan(u.x, u.y, defender.x, defender.y) <= 1);
+}
+
+// Grave Warden aura: raiders beside a living warden take -2 damage.
+function wardenGuarded(units, defender) {
+  return defender.cls !== 'Grave Warden' && units.some((u) => u.hp > 0
+    && u.cls === 'Grave Warden' && u.side === defender.side
+    && manhattan(u.x, u.y, defender.x, defender.y) === 1);
 }
 
 // The forecast panel's numbers, each with its reason attached.
@@ -67,8 +94,8 @@ export function forecast(units, attacker, defender, opts = {}) {
   }
   const link = opts.noLink ? null : linkAlly(units, attacker, defender);
   if (link) {
-    damage += 3;
-    reasons.push(`LINK with ${link.name} +3 dmg, +2 chip`);
+    damage += linkBonus();
+    reasons.push(`LINK with ${link.name} +${linkBonus()} dmg, +${linkChip()} chip`);
   }
   if (defender.status && defender.status.freeze > 0) {
     hit += 15;
@@ -89,6 +116,10 @@ export function forecast(units, attacker, defender, opts = {}) {
   if (shieldedBy(units, defender)) {
     damage -= 3;
     reasons.push('Shield Wall -3 dmg');
+  }
+  if (wardenGuarded(units, defender)) {
+    damage -= 2;
+    reasons.push('Warden Aura -2 dmg');
   }
   const status = opts.statusLabel || statusOnHit(attacker);
   if (status) reasons.push(`applies ${STATUS_META[status].icon} ${STATUS_META[status].label}`);
@@ -126,19 +157,24 @@ export function resolveAttack(units, attacker, defender, rng, opts = {}) {
     else {
       applyStatus(events, defender, f.status, attacker.name);
       if (f.link) { // the support chip: armour does not stop a link strike
-        defender.hp = Math.max(0, defender.hp - 2);
-        events.push({ type: 'link', unit: defender, ally: f.link, amount: 2,
-          text: `LINK! ${f.link.name} chips ${defender.name} for 2` });
+        defender.hp = Math.max(0, defender.hp - linkChip());
+        events.push({ type: 'link', unit: defender, ally: f.link, amount: linkChip(),
+          text: `LINK! ${f.link.name} chips ${defender.name} for ${linkChip()}` });
         if (defender.hp === 0) events.push({ type: 'death', unit: defender, text: `${defender.name} falls!` });
       }
     }
-    // Enraged boss: the Shrine Slam splashes every hero next to the target.
+    // Boss phase 2 (enraged): the slam splashes heroes next to the target.
+    // Phase 3: Ember Nova — every hero beside Gorath himself takes 5.
     if (attacker.enraged && manhattan(attacker.x, attacker.y, defender.x, defender.y) === 1) {
+      const nova = attacker.phase3;
+      const cx = nova ? attacker.x : defender.x, cy = nova ? attacker.y : defender.y;
+      const amount = nova ? 5 : 4;
       for (const u of units) {
         if (u.hp <= 0 || u.side === attacker.side || u.id === defender.id) continue;
-        if (manhattan(u.x, u.y, defender.x, defender.y) !== 1) continue;
-        u.hp = Math.max(0, u.hp - 4);
-        events.push({ type: 'splash', unit: u, amount: 4, text: `Shrine Slam splashes ${u.name} for 4` });
+        if (manhattan(u.x, u.y, cx, cy) !== 1) continue;
+        u.hp = Math.max(0, u.hp - amount);
+        events.push({ type: 'splash', unit: u, amount,
+          text: nova ? `EMBER NOVA blasts ${u.name} for ${amount}` : `Shrine Slam splashes ${u.name} for ${amount}` });
         if (u.hp === 0) events.push({ type: 'death', unit: u, text: `${u.name} falls!` });
       }
     }
@@ -220,6 +256,21 @@ export function tickStatuses(units, side, weather = WEATHERS[0]) {
         text: `The lava vent scorches ${u.name} -${t.hazard} HP` });
       if (u.hp === 0) events.push({ type: 'death', unit: u, text: `${u.name} falls!` });
     }
+  }
+  return events;
+}
+
+// Cinder Imp death burst: 4 flat damage to every adjacent unit, both
+// sides — kill imps from range, or park them next to their own friends.
+export function explodeImp(units, imp) {
+  const events = [{ type: 'explode', unit: imp, amount: 0,
+    text: `💥 ${imp.name} EXPLODES — 4 dmg to everyone adjacent!` }];
+  for (const u of units) {
+    if (u.hp <= 0 || u.id === imp.id) continue;
+    if (manhattan(u.x, u.y, imp.x, imp.y) !== 1) continue;
+    u.hp = Math.max(0, u.hp - 4);
+    events.push({ type: 'splash', unit: u, amount: 4, text: `Cinder burst scorches ${u.name} for 4` });
+    if (u.hp === 0) events.push({ type: 'death', unit: u, text: `${u.name} falls!` });
   }
   return events;
 }
